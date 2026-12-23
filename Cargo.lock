@@ -3669,16 +3669,18 @@ dependencies = [
 
 [[package]]
 name = "todo-rust-native"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "auto-launch",
  "chrono",
  "dirs 6.0.0",
  "eframe",
  "notify-rust",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "tray-icon",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

@@ -4,6 +4,7 @@
 mod icons;
 mod model;
 mod theme;
+mod win_util;
 
 use auto_launch::{AutoLaunch, AutoLaunchBuilder};
 use chrono::{Datelike, Duration as ChronoDuration, Local, NaiveDate, NaiveDateTime, NaiveTime};
@@ -22,8 +23,9 @@ use model::{
     Recurrence, SortOrder, Task, TaskStatus, UiSettings, APP_NAME, DUE_FORMAT,
 };
 use notify_rust::Notification;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -42,6 +44,7 @@ struct SharedState {
     notifications_enabled: bool,
     save_path: PathBuf,
     quit_requested: bool,
+    hwnd: AtomicIsize,
     version: u64,
 }
 
@@ -100,8 +103,9 @@ struct TodoApp {
     auto_launch_path: Option<String>,
     autostart_enabled: bool,
 
-    // Keep tray icon alive for the lifetime of the app
+    // Keep tray icon & single-instance lock alive for the lifetime of the app
     _tray_icon: Option<TrayIcon>,
+    _single_instance: Option<win_util::SingleInstanceGuard>,
     stop_bg: Arc<AtomicBool>,
 
     // Composer state
@@ -147,7 +151,11 @@ struct TodoApp {
 }
 
 impl TodoApp {
-    fn new(cc: &eframe::CreationContext<'_>, start_minimized_arg: bool) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        start_minimized_arg: bool,
+        single_instance: Option<win_util::SingleInstanceGuard>,
+    ) -> Self {
         let data_dir = get_data_dir();
         let save_path = data_dir.join("tasks.json");
         let settings_path = data_dir.join("settings.json");
@@ -203,11 +211,24 @@ impl TodoApp {
 
         let pending_hide_on_start = start_minimized_arg && tray_icon.is_some();
 
+        let raw_hwnd = match cc.window_handle() {
+            Ok(wh) => match wh.as_raw() {
+                RawWindowHandle::Win32(h) => h.hwnd.get(),
+                _ => 0,
+            },
+            Err(_) => 0,
+        };
+        let wake_event_raw = single_instance
+            .as_ref()
+            .map(|g| g.wake_event_raw())
+            .unwrap_or(0);
+
         let shared = Arc::new(Mutex::new(SharedState {
             tasks: tasks.clone(),
             notifications_enabled: settings.notifications_enabled,
             save_path,
             quit_requested: false,
+            hwnd: AtomicIsize::new(raw_hwnd),
             version: 0,
         }));
 
@@ -215,6 +236,7 @@ impl TodoApp {
         spawn_background_worker(
             Arc::clone(&shared),
             Arc::clone(&stop_bg),
+            wake_event_raw,
             cc.egui_ctx.clone(),
         );
 
@@ -228,6 +250,7 @@ impl TodoApp {
             auto_launch_path,
             autostart_enabled,
             _tray_icon: tray_icon,
+            _single_instance: single_instance,
             stop_bg,
             new_task_text: String::new(),
             new_due_text: String::new(),
@@ -513,19 +536,21 @@ impl eframe::App for TodoApp {
         // Hide window on first frame when launched with --minimized
         if self.pending_hide_on_start {
             self.pending_hide_on_start = false;
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            if let Ok(s) = self.shared.lock() {
+                win_util::hide_to_tray(s.hwnd.load(Ordering::Relaxed));
+            }
         }
 
-        // Handle close-to-tray gracefully
+        // Handle close-to-tray gracefully via direct Win32 SW_HIDE
         if ctx.input(|i| i.viewport().close_requested()) {
-            let quit_requested = self
+            let (quit_requested, hwnd) = self
                 .shared
                 .lock()
-                .map(|s| s.quit_requested)
-                .unwrap_or(false);
+                .map(|s| (s.quit_requested, s.hwnd.load(Ordering::Relaxed)))
+                .unwrap_or((false, 0));
             if self.settings.close_to_tray && !quit_requested && self._tray_icon.is_some() {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+                win_util::hide_to_tray(hwnd);
             }
         }
 
@@ -1098,7 +1123,7 @@ impl TodoApp {
                         }
                     }
                     ui.label(
-                        RichText::new("v0.3.1  ·  Atomic JSON saves")
+                        RichText::new("v0.3.2  ·  Atomic JSON saves")
                             .size(11.5)
                             .color(p.muted),
                     );
@@ -3055,6 +3080,7 @@ fn m3_checkbox(ui: &mut egui::Ui, checked: &mut bool, p: &M3Palette) -> egui::Re
 fn spawn_background_worker(
     shared: Arc<Mutex<SharedState>>,
     stop: Arc<AtomicBool>,
+    wake_event_raw: isize,
     ctx: egui::Context,
 ) {
     thread::spawn(move || {
@@ -3062,20 +3088,32 @@ fn spawn_background_worker(
         let tray_rx = TrayIconEvent::receiver();
         let mut last_reminder_check = Instant::now() - Duration::from_secs(10);
 
+        let restore_window = |shared: &Arc<Mutex<SharedState>>, ctx: &egui::Context| {
+            if let Ok(s) = shared.lock() {
+                win_util::show_and_focus(s.hwnd.load(Ordering::Relaxed));
+            }
+            ctx.request_repaint();
+        };
+
         while !stop.load(Ordering::Relaxed) {
+            // Wake-up signal from launching a second instance (shortcut / exe)
+            if win_util::poll_wake_event(wake_event_raw) {
+                restore_window(&shared, &ctx);
+            }
+
             while let Ok(ev) = menu_rx.try_recv() {
                 match ev.id.0.as_str() {
                     "open" => {
-                        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                        ctx.send_viewport_cmd(ViewportCommand::Focus);
-                        ctx.request_repaint();
+                        restore_window(&shared, &ctx);
                     }
                     "quit" => {
-                        if let Ok(mut s) = shared.lock() {
+                        let hwnd = if let Ok(mut s) = shared.lock() {
                             s.quit_requested = true;
-                        }
-                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                            s.hwnd.load(Ordering::Relaxed)
+                        } else {
+                            0
+                        };
+                        win_util::request_close(hwnd);
                         ctx.request_repaint();
                     }
                     _ => {}
@@ -3083,18 +3121,19 @@ fn spawn_background_worker(
             }
 
             while let Ok(ev) = tray_rx.try_recv() {
-                if matches!(
+                let should_open = matches!(
                     ev,
                     TrayIconEvent::Click {
                         button: MouseButton::Left,
                         button_state: MouseButtonState::Up,
                         ..
+                    } | TrayIconEvent::DoubleClick {
+                        button: MouseButton::Left,
+                        ..
                     }
-                ) {
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(ViewportCommand::Focus);
-                    ctx.request_repaint();
+                );
+                if should_open {
+                    restore_window(&shared, &ctx);
                 }
             }
 
@@ -3198,6 +3237,12 @@ fn send_notification(title: &str, body: &str) {
 
 fn main() -> eframe::Result<()> {
     let start_minimized_arg = std::env::args().any(|a| a == "--minimized");
+
+    // Single-instance check: if already running, wake its window and exit cleanly.
+    let Some(single_instance) = win_util::acquire_single_instance(!start_minimized_arg) else {
+        return Ok(());
+    };
+
     let settings = load_settings(&get_data_dir().join("settings.json"));
     let (rgba, width, height) = build_app_icon_rgba(settings.accent);
     let initial_size = if settings.kanban_view {
@@ -3219,9 +3264,10 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
 
+    let mut guard_slot = Some(single_instance);
     eframe::run_native(
         "Tasks",
         options,
-        Box::new(move |cc| Ok(Box::new(TodoApp::new(cc, start_minimized_arg)))),
+        Box::new(move |cc| Ok(Box::new(TodoApp::new(cc, start_minimized_arg, guard_slot.take())))),
     )
 }

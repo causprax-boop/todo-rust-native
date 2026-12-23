@@ -2,6 +2,13 @@
 
 All notable changes to **Tasks (`todo-rust-native`)** are documented in this file.
 
+## [0.3.2] - 2026-12-23
+
+### Fixed
+- **Window stuck hidden / fails to reopen from tray:** Replaced `ViewportCommand::Visible(false/true)` and background `ViewportCommand::Close` with direct Win32 `HWND` calls (`ShowWindow`, `SetForegroundWindow`, `PostMessageW(WM_CLOSE)`) captured via `raw-window-handle`. Restoring from the system tray and quitting now work immediately even when `egui::update()` is paused while hidden.
+- **Single-instance wake-up:** Launching `todo-rust-native.exe` or clicking a shortcut while it is already running in the tray now signals the existing instance (`Local\RustTodoWakeEvent`) to pop its window straight to the foreground instead of leaving a hidden window behind.
+- Tray left-click, double-click, and **Open Tasks** menu item all reliably restore and focus the window.
+
 ## [0.3.1] - 2026-12-23
 
 ### Improved
