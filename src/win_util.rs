@@ -3,6 +3,9 @@
 
 #[cfg(windows)]
 mod imp {
+    use std::os::windows::process::CommandExt;
+    use std::path::PathBuf;
+    use std::process::Command;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::thread;
@@ -15,10 +18,13 @@ mod imp {
     use windows_sys::Win32::System::Threading::{
         CreateEventW, CreateMutexW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
     };
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         RegisterHotKey, UnregisterHotKey, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
     };
-    use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+    use windows_sys::Win32::UI::Shell::{SetCurrentProcessExplicitAppUserModelID, ShellExecuteW};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetSystemMetrics, IsIconic, IsWindowVisible, PeekMessageW, PostMessageW,
         SetForegroundWindow, SetWindowPos, ShowWindow, HWND_NOTOPMOST, HWND_TOPMOST, MSG,
@@ -260,10 +266,76 @@ mod imp {
             UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID);
         });
     }
+
+    pub fn open_url_or_file(target: &str) {
+        let op = to_wide("open\0");
+        let file = to_wide(&format!("{target}\0"));
+        unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOW,
+            );
+        }
+    }
+
+    pub fn pick_image_file(owner_hwnd: isize) -> Option<PathBuf> {
+        let filter = to_wide(
+            "Images (*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp)\0*.png;*.jpg;*.jpeg;*.webp;*.gif;*.bmp\0All Files (*.*)\0*.*\0\0",
+        );
+        let title = to_wide("Select image to attach\0");
+        let mut buf: Vec<u16> = vec![0; 1024];
+        unsafe {
+            let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+            ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+            ofn.hwndOwner = owner_hwnd as _;
+            ofn.lpstrFilter = filter.as_ptr();
+            ofn.lpstrFile = buf.as_mut_ptr();
+            ofn.nMaxFile = buf.len() as u32;
+            ofn.lpstrTitle = title.as_ptr();
+            ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+            if GetOpenFileNameW(&mut ofn) != 0 {
+                let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                if len > 0 {
+                    return Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
+                }
+            }
+        }
+        None
+    }
+
+    /// Downloads a YouTube thumbnail quietly into cache dir using built-in `curl.exe`.
+    pub fn download_file_quiet(url: &str, dest: &std::path::Path) -> bool {
+        if let Some(parent) = dest.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = dest.with_extension("jpg.part");
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let ok = Command::new("curl.exe")
+            .args(["-fsSL", "--max-time", "8", "-o"])
+            .arg(&tmp)
+            .arg(url)
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .is_ok_and(|s| s.success());
+        if ok && tmp.exists() {
+            if std::fs::rename(&tmp, dest).is_err() {
+                let _ = std::fs::remove_file(dest);
+                return std::fs::rename(&tmp, dest).is_ok();
+            }
+            return true;
+        }
+        let _ = std::fs::remove_file(&tmp);
+        false
+    }
 }
 
 #[cfg(not(windows))]
 mod imp {
+    use std::path::PathBuf;
     use std::sync::atomic::AtomicBool;
     use std::sync::Arc;
     pub struct SingleInstanceGuard;
@@ -291,11 +363,18 @@ mod imp {
         _on_press: impl Fn() + Send + 'static,
     ) {
     }
+    pub fn open_url_or_file(_target: &str) {}
+    pub fn pick_image_file(_owner_hwnd: isize) -> Option<PathBuf> {
+        None
+    }
+    pub fn download_file_quiet(_url: &str, _dest: &std::path::Path) -> bool {
+        false
+    }
 }
 
 pub use imp::{
-    acquire_single_instance, hide_to_tray, poll_wake_event, register_app_user_model_id,
-    request_close, request_close_wake, set_always_on_top, set_process_app_id, set_window_size,
-    show_and_focus,
+    acquire_single_instance, download_file_quiet, hide_to_tray, open_url_or_file, pick_image_file,
+    poll_wake_event, register_app_user_model_id, request_close, request_close_wake,
+    set_always_on_top, set_process_app_id, set_window_size, show_and_focus,
     spawn_global_hotkey_listener, SingleInstanceGuard,
 };

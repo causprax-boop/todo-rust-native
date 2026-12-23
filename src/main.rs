@@ -4,6 +4,7 @@
 mod icons;
 mod model;
 mod nlp;
+mod notepad;
 mod theme;
 mod win_util;
 
@@ -18,13 +19,15 @@ use icons::{
     paint_grip_dots, paint_icon, CatMood, Icon,
 };
 use model::{
-    days_in_month, export_backup, find_latest_backup, format_friendly_due, get_data_dir,
-    import_backup_file, is_task_overdue, load_settings, load_tasks, parse_optional_due,
-    preset_today_18, preset_tomorrow_9, save_settings_to_disk, save_tasks_to_disk, AccentColor,
-    CustomTag, Filter, Priority, Recurrence, SortOrder, Subtask, Task, UiSettings, APP_NAME,
-    DATE_FORMAT, DUE_FORMAT,
+    copy_image_into_attachments, days_in_month, delete_attachment_file, export_backup,
+    extract_urls_from_text, extract_youtube_id, find_latest_backup, format_friendly_due,
+    get_attachments_dir, get_data_dir, import_backup_file, is_task_overdue, load_settings,
+    load_tasks, normalize_url, parse_optional_due, preset_today_18, preset_tomorrow_9,
+    save_settings_to_disk, save_tasks_to_disk, AccentColor, CustomTag, Filter, Priority,
+    Recurrence, SortOrder, Subtask, Task, TaskLink, UiSettings, APP_NAME, DATE_FORMAT, DUE_FORMAT,
 };
 use nlp::extract_natural_due;
+use notepad::{render_link_card, render_youtube_embed_card, NotepadAssets};
 use notify_rust::Notification;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::collections::HashSet;
@@ -103,6 +106,13 @@ impl DatePickerState {
 // Main Application Struct
 // ============================================================================
 
+#[derive(PartialEq, Clone, Copy, Debug, Default)]
+enum AppTab {
+    #[default]
+    Tasks,
+    CurrentTask,
+}
+
 struct TodoApp {
     tasks: Vec<Task>,
     settings: UiSettings,
@@ -161,7 +171,17 @@ struct TodoApp {
     new_tag_color: u8,
     pending_import: Option<(PathBuf, Vec<Task>)>,
 
-    // UI overlays
+    // UI overlays & tabs
+    active_tab: AppTab,
+    current_task_id: Option<u128>,
+    current_subtask_draft: String,
+    notepad_assets: NotepadAssets,
+    notepad_text: String,
+    notepad_dirty_at: Option<Instant>,
+    show_add_link: bool,
+    new_link_url: String,
+    new_link_title: String,
+    new_link_error: Option<String>,
     show_settings: bool,
     toast: Option<Toast>,
     pending_hide_on_start: bool,
@@ -322,6 +342,16 @@ impl TodoApp {
             new_tag_name: String::new(),
             new_tag_color: 4,
             pending_import: None,
+            active_tab: AppTab::Tasks,
+            current_task_id: None,
+            current_subtask_draft: String::new(),
+            notepad_assets: NotepadAssets::new(),
+            notepad_text: String::new(),
+            notepad_dirty_at: None,
+            show_add_link: false,
+            new_link_url: String::new(),
+            new_link_title: String::new(),
+            new_link_error: None,
             show_settings: false,
             toast: None,
             pending_hide_on_start,
@@ -340,6 +370,7 @@ impl TodoApp {
             }
             if state.hotkey_focus_composer {
                 state.hotkey_focus_composer = false;
+                self.active_tab = AppTab::Tasks;
                 self.composer_focus_requested = true;
             }
         }
@@ -479,6 +510,8 @@ impl TodoApp {
             recurrence: self.new_recurrence,
             notes: self.new_notes.trim().to_string(),
             subtasks: Vec::new(),
+            images: Vec::new(),
+            links: Vec::new(),
         };
 
         self.tasks.insert(0, task);
@@ -553,11 +586,66 @@ impl TodoApp {
         self.persist_tasks();
     }
 
+    fn flush_notepad_save(&mut self) {
+        if self.notepad_dirty_at.take().is_some() {
+            if let Some(id) = self.current_task_id {
+                if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
+                    if task.notes != self.notepad_text {
+                        task.notes = self.notepad_text.clone();
+                        self.persist_tasks();
+                    }
+                }
+            }
+        }
+    }
+
+    fn open_in_current_tab(&mut self, id: u128) {
+        self.flush_notepad_save();
+        if self.editing_id.is_some_and(|eid| eid != id) {
+            self.cancel_edit();
+        }
+        self.current_task_id = Some(id);
+        self.notepad_text = self
+            .tasks
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| t.notes.clone())
+            .unwrap_or_default();
+        self.notepad_dirty_at = None;
+        self.current_subtask_draft.clear();
+        self.show_add_link = false;
+        self.new_link_url.clear();
+        self.new_link_title.clear();
+        self.new_link_error = None;
+        self.active_tab = AppTab::CurrentTask;
+    }
+
+    fn attach_image_from_path(&mut self, task_id: u128, src: &std::path::Path) {
+        let img_id = next_id();
+        match copy_image_into_attachments(src, task_id, img_id) {
+            Ok(img) => {
+                if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
+                    task.images.push(img);
+                }
+                self.persist_tasks();
+                self.show_toast("Image attached", None);
+            }
+            Err(err) => self.show_toast(err, None),
+        }
+    }
+
     fn delete_task(&mut self, id: u128) {
         if let Some(pos) = self.tasks.iter().position(|t| t.id == id) {
             let removed = self.tasks.remove(pos);
             if self.editing_id == Some(id) {
                 self.cancel_edit();
+            }
+            if self.current_task_id == Some(id) {
+                self.current_task_id = None;
+                self.current_subtask_draft.clear();
+                if self.active_tab == AppTab::CurrentTask {
+                    self.active_tab = AppTab::Tasks;
+                }
             }
             self.expanded_subtasks.remove(&id);
             self.persist_tasks();
@@ -590,6 +678,7 @@ impl TodoApp {
 
 impl Drop for TodoApp {
     fn drop(&mut self) {
+        self.flush_notepad_save();
         self.stop_bg.store(true, Ordering::Relaxed);
     }
 }
@@ -601,6 +690,14 @@ impl Drop for TodoApp {
 impl eframe::App for TodoApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.sync_from_background();
+        self.notepad_assets.poll_yt_results(ctx);
+
+        // Auto-save Ongoing notepad shortly after typing stops
+        if let Some(dirty_at) = self.notepad_dirty_at {
+            if dirty_at.elapsed() >= Duration::from_millis(450) {
+                self.flush_notepad_save();
+            }
+        }
 
         // Keep cached Win32 HWND valid for tray show/hide/quit.
         if let Ok(s) = self.shared.lock() {
@@ -648,6 +745,7 @@ impl eframe::App for TodoApp {
             self.toggle_mini_mode(ctx);
         }
         if focus_search && !self.settings.mini_mode {
+            self.active_tab = AppTab::Tasks;
             self.search_focus_requested = true;
         }
 
@@ -895,6 +993,65 @@ impl eframe::App for TodoApp {
                 if self.show_settings {
                     self.render_settings_card(ui, ctx, &p);
                     ui.add_space(10.0);
+                }
+
+                // Workspace tabs: Tasks | Ongoing
+                let has_current = self
+                    .current_task_id
+                    .is_some_and(|cid| self.tasks.iter().any(|t| t.id == cid));
+                Frame::NONE
+                    .fill(p.surface_container_low)
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::same(3))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 3.0;
+                            let tabs = [
+                                (AppTab::Tasks, "Tasks".to_string()),
+                                (
+                                    AppTab::CurrentTask,
+                                    if has_current {
+                                        "Ongoing •".to_string()
+                                    } else {
+                                        "Ongoing".to_string()
+                                    },
+                                ),
+                            ];
+                            for (tab, label) in tabs {
+                                let selected = self.active_tab == tab;
+                                let (bg, fg, border) = if selected {
+                                    (
+                                        p.surface_container_lowest,
+                                        p.on_surface,
+                                        Stroke::new(0.8_f32, p.outline_variant),
+                                    )
+                                } else {
+                                    (Color32::TRANSPARENT, p.on_surface_variant, Stroke::NONE)
+                                };
+                                let btn = egui::Button::new(semibold_text(&label, 12.2, fg))
+                                    .fill(bg)
+                                    .stroke(border)
+                                    .corner_radius(CornerRadius::same(11))
+                                    .min_size(Vec2::new(88.0, 26.0));
+                                if ui
+                                    .add(btn)
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    if tab == AppTab::Tasks {
+                                        self.flush_notepad_save();
+                                    }
+                                    self.active_tab = tab;
+                                }
+                            }
+                        });
+                    });
+
+                ui.add_space(10.0);
+
+                if self.active_tab == AppTab::CurrentTask {
+                    self.render_current_task_view(ui, ctx, now, &p, time);
+                    return;
                 }
 
                 self.render_composer_card(ui, now, &p);
@@ -1911,6 +2068,7 @@ impl TodoApp {
         let mut snooze_req: Option<(u128, i64)> = None;
         let mut edit_req: Option<u128> = None;
         let mut delete_req: Option<u128> = None;
+        let mut open_current_req: Option<u128> = None;
         let mut commit_edit_req = false;
         let mut cancel_edit_req = false;
         let mut drop_before: Option<u128> = None;
@@ -2114,12 +2272,13 @@ impl TodoApp {
                                     } else {
                                         CatMood::Sleep
                                     };
+                                    let cat_sz = if compact { 28.0 } else { 34.0 };
                                     if cat_status_button(
                                         ui,
                                         &mut checked_val,
                                         mood,
                                         p,
-                                        if compact { 28.0 } else { 34.0 },
+                                        cat_sz,
                                         time,
                                     )
                                     .changed()
@@ -2130,13 +2289,49 @@ impl TodoApp {
                                     let actions_w = 88.0_f32;
                                     let center_w =
                                         (ui.available_width() - actions_w - 8.0).max(80.0);
+                                    let mut opened_here = false;
 
-                                    ui.allocate_ui_with_layout(
-                                        Vec2::new(center_w, 0.0),
+                                    let note_preview = task
+                                        .notes
+                                        .lines()
+                                        .map(str::trim)
+                                        .find(|l| !l.is_empty());
+                                    let (sub_done, sub_total) = task.subtask_counts();
+                                    let img_count = task.images.len();
+                                    let link_count = task.links.len();
+                                    let show_badges = task.due_at.is_some()
+                                        || task.priority == Priority::High
+                                        || task.has_tag()
+                                        || task.recurrence != Recurrence::None
+                                        || sub_total > 0
+                                        || img_count > 0
+                                        || link_count > 0;
+
+                                    let text_line_h = ui.fonts(|f| {
+                                        f.layout(
+                                            task.text.clone(),
+                                            FontId::new(font_sz, FontFamily::Proportional),
+                                            p.on_surface,
+                                            center_w,
+                                        )
+                                        .rect
+                                        .height()
+                                    });
+                                    let top_pad = if note_preview.is_none() && !show_badges {
+                                        ((cat_sz - text_line_h) * 0.5).max(0.0)
+                                    } else {
+                                        1.5
+                                    };
+
+                                    let center_resp = ui.allocate_ui_with_layout(
+                                        Vec2::new(center_w, cat_sz),
                                         Layout::top_down(Align::LEFT),
                                         |ui| {
                                             ui.set_width(center_w);
                                             ui.spacing_mut().item_spacing.y = 3.0;
+                                            if top_pad > 0.0 {
+                                                ui.add_space(top_pad);
+                                            }
 
                                             let text_rich = if task.completed {
                                                 RichText::new(&task.text)
@@ -2148,25 +2343,39 @@ impl TodoApp {
                                                     .size(font_sz)
                                                     .color(p.on_surface)
                                             };
-                                            ui.add(egui::Label::new(text_rich).wrap());
-
-                                            if !task.notes.is_empty() {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(&task.notes)
-                                                            .size(11.8 * self.settings.font_scale)
-                                                            .color(p.on_surface_variant),
-                                                    )
-                                                    .wrap(),
+                                            let title_resp = ui
+                                                .add(
+                                                    egui::Label::new(text_rich)
+                                                        .wrap()
+                                                        .sense(Sense::click()),
+                                                )
+                                                .on_hover_text(
+                                                    "Double-click to open in Ongoing",
                                                 );
+                                            if title_resp.double_clicked() {
+                                                opened_here = true;
                                             }
 
-                                            let (sub_done, sub_total) = task.subtask_counts();
-                                            let show_badges = task.due_at.is_some()
-                                                || task.priority == Priority::High
-                                                || task.has_tag()
-                                                || task.recurrence != Recurrence::None
-                                                || sub_total > 0;
+                                            if let Some(preview) = note_preview {
+                                                let notes_resp = ui
+                                                    .add(
+                                                        egui::Label::new(
+                                                            RichText::new(preview)
+                                                                .size(
+                                                                    11.8 * self.settings.font_scale,
+                                                                )
+                                                                .color(p.on_surface_variant),
+                                                        )
+                                                        .truncate()
+                                                        .sense(Sense::click()),
+                                                    )
+                                                    .on_hover_text(
+                                                        "Double-click to open in Ongoing",
+                                                    );
+                                                if notes_resp.double_clicked() {
+                                                    opened_here = true;
+                                                }
+                                            }
 
                                             if show_badges {
                                                 ui.horizontal_wrapped(|ui| {
@@ -2243,6 +2452,29 @@ impl TodoApp {
                                                         );
                                                     }
 
+                                                    if img_count > 0 {
+                                                        pill_badge(
+                                                            ui,
+                                                            &format!(
+                                                                "{img_count} img"
+                                                            ),
+                                                            p.surface_container,
+                                                            p.on_surface_variant,
+                                                        );
+                                                    }
+
+                                                    if link_count > 0 {
+                                                        pill_badge(
+                                                            ui,
+                                                            &format!(
+                                                                "{link_count} link{}",
+                                                                if link_count == 1 { "" } else { "s" }
+                                                            ),
+                                                            p.primary_container,
+                                                            p.on_primary_container,
+                                                        );
+                                                    }
+
                                                     if is_overdue {
                                                         if tiny_chip(
                                                             ui,
@@ -2273,6 +2505,18 @@ impl TodoApp {
                                             }
                                         },
                                     );
+
+                                    if opened_here
+                                        || (!is_dragging
+                                            && ui.rect_contains_pointer(center_resp.response.rect)
+                                            && ui.input(|i| {
+                                                i.pointer.button_double_clicked(
+                                                    egui::PointerButton::Primary,
+                                                )
+                                            }))
+                                    {
+                                        open_current_req = Some(id);
+                                    }
 
                                     // Right action icons: Subtasks / Edit / Delete
                                     ui.horizontal(|ui| {
@@ -2547,6 +2791,960 @@ impl TodoApp {
         if let Some(id) = delete_req {
             self.delete_task(id);
         }
+        if let Some(id) = open_current_req {
+            self.open_in_current_tab(id);
+        }
+    }
+
+    fn render_current_task_view(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        now: NaiveDateTime,
+        p: &M3Palette,
+        time: f64,
+    ) {
+        let Some(id) = self.current_task_id else {
+            Frame::NONE
+                .fill(p.surface_container_lowest)
+                .corner_radius(CornerRadius::same(18))
+                .stroke(Stroke::new(1.0_f32, p.outline_variant))
+                .inner_margin(Margin::same(28))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.vertical_centered(|ui| {
+                        let (cat_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(68.0), Sense::hover());
+                        ui.painter().circle_filled(
+                            cat_rect.center(),
+                            34.0,
+                            p.primary_container,
+                        );
+                        paint_cat_face(
+                            ui.painter(),
+                            cat_rect.shrink(9.0),
+                            CatMood::Sleep,
+                            Color32::WHITE,
+                            Color32::from_rgb(244, 143, 177),
+                            Color32::from_rgb(22, 38, 68),
+                            p.primary,
+                            time,
+                        );
+                        ui.add_space(12.0);
+                        ui.label(semibold_text("No ongoing task selected", 15.5, p.on_surface));
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                "Double-click any task in the Tasks tab to open its notepad here.",
+                            )
+                            .size(12.5)
+                            .color(p.muted),
+                        );
+                        ui.add_space(12.0);
+                        let back_btn = egui::Button::new(semibold_text(
+                            "Go to Tasks",
+                            12.5,
+                            p.on_primary,
+                        ))
+                        .fill(p.primary)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(14))
+                        .min_size(Vec2::new(110.0, 32.0));
+                        if ui
+                            .add(back_btn)
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.active_tab = AppTab::Tasks;
+                        }
+                    });
+                });
+            return;
+        };
+
+        // Support drag-and-drop image files onto the Ongoing notepad page
+        let dropped_paths: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        for path in dropped_paths {
+            self.attach_image_from_path(id, &path);
+        }
+
+        // Ctrl+S forces immediate notepad save
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::S)) {
+            self.flush_notepad_save();
+            self.show_toast("Notes saved", None);
+        }
+
+        let Some(task) = self.tasks.iter().find(|t| t.id == id).cloned() else {
+            self.current_task_id = None;
+            return;
+        };
+
+        let is_overdue = is_task_overdue(&task, now);
+        let is_editing = self.editing_id == Some(id);
+        let mood = if task.completed {
+            CatMood::Happy
+        } else if is_overdue || task.priority == Priority::High {
+            CatMood::Hurry
+        } else {
+            CatMood::Sleep
+        };
+
+        let mut go_back = false;
+        let mut toggle_req: Option<bool> = None;
+        let mut snooze_req: Option<i64> = None;
+        let mut edit_req = false;
+        let mut delete_req = false;
+        let mut commit_edit_req = false;
+        let mut cancel_edit_req = false;
+        let mut pick_image_req = false;
+        let mut remove_image_req: Option<(u128, String)> = None;
+        let mut open_target_req: Option<String> = None;
+        let mut copy_text_req: Option<String> = None;
+        let mut add_link_req: Option<(String, String)> = None;
+        let mut remove_link_req: Option<u128> = None;
+        let mut subtask_toggle: Option<(u128, bool)> = None;
+        let mut subtask_delete: Option<u128> = None;
+        let mut subtask_add: Option<String> = None;
+
+        // Gather URLs written directly in the notepad (deduped against saved links)
+        let saved_urls_lower: HashSet<String> = task
+            .links
+            .iter()
+            .map(|l| l.url.to_ascii_lowercase())
+            .collect();
+        let auto_urls: Vec<String> = extract_urls_from_text(&self.notepad_text)
+            .into_iter()
+            .filter(|u| !saved_urls_lower.contains(&u.to_ascii_lowercase()))
+            .collect();
+
+        egui::ScrollArea::vertical()
+            .id_salt("ongoing_notepad_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let card_fill = p.surface_container_lowest;
+                let card_border = if is_editing {
+                    Stroke::new(1.6_f32, p.primary)
+                } else if is_overdue {
+                    Stroke::new(1.3_f32, p.error)
+                } else {
+                    Stroke::new(1.0_f32, p.outline_variant)
+                };
+
+                Frame::NONE
+                    .fill(card_fill)
+                    .corner_radius(CornerRadius::same(18))
+                    .stroke(card_border)
+                    .shadow(p.card_shadow(false))
+                    .inner_margin(Margin::same(16))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+
+                        // Top action strip inside Ongoing notepad card
+                        ui.horizontal(|ui| {
+                            if tiny_chip(
+                                ui,
+                                "← Back",
+                                p.surface_container_low,
+                                p.on_surface_variant,
+                                Stroke::new(1.0_f32, p.outline_variant),
+                            )
+                            .clicked()
+                            {
+                                go_back = true;
+                            }
+
+                            let (status_lbl, status_bg, status_fg) = if task.completed {
+                                ("Done", p.success_container, p.success)
+                            } else if is_overdue {
+                                ("Overdue", p.error_container, p.on_error_container)
+                            } else if task.priority == Priority::High {
+                                ("High priority", p.error_container, p.on_error_container)
+                            } else {
+                                ("Ongoing", p.primary_container, p.on_primary_container)
+                            };
+                            pill_badge(ui, status_lbl, status_bg, status_fg);
+
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if icon_button(
+                                    ui,
+                                    Icon::Trash,
+                                    28.0,
+                                    p.error,
+                                    p.error_container,
+                                    card_fill,
+                                    "Delete task",
+                                )
+                                .clicked()
+                                {
+                                    delete_req = true;
+                                }
+                                if !is_editing
+                                    && icon_button(
+                                        ui,
+                                        Icon::Edit,
+                                        28.0,
+                                        p.on_surface_variant,
+                                        p.surface_container,
+                                        card_fill,
+                                        "Edit task details",
+                                    )
+                                    .clicked()
+                                {
+                                    edit_req = true;
+                                }
+                            });
+                        });
+
+                        ui.add_space(12.0);
+
+                        if is_editing {
+                            let mut checked_val = task.completed;
+                            let (save, cancel, toggled, deleted) = render_edit_card_body(
+                                ui,
+                                id,
+                                &mut checked_val,
+                                is_overdue || task.priority == Priority::High,
+                                &mut self.editing_text,
+                                &mut self.editing_notes,
+                                &mut self.editing_due,
+                                &mut self.editing_priority,
+                                &mut self.editing_category,
+                                &mut self.editing_recurrence,
+                                &self.settings.custom_tags,
+                                self.editing_error.as_deref(),
+                                p,
+                                card_fill,
+                                time,
+                            );
+                            if deleted {
+                                delete_req = true;
+                            } else {
+                                if toggled {
+                                    toggle_req = Some(checked_val);
+                                }
+                                if save {
+                                    commit_edit_req = true;
+                                }
+                                if cancel {
+                                    cancel_edit_req = true;
+                                }
+                            }
+                            return;
+                        }
+
+                        // Compact hero header: cat status button + vertically aligned title
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            let hero_cat_sz = 44.0_f32;
+                            let mut checked_val = task.completed;
+                            if cat_status_button(
+                                ui,
+                                &mut checked_val,
+                                mood,
+                                p,
+                                hero_cat_sz,
+                                time,
+                            )
+                            .changed()
+                            {
+                                toggle_req = Some(checked_val);
+                            }
+                            let title_w = ui.available_width().max(80.0);
+                            let has_hero_badges = task.due_at.is_some()
+                                || task.has_tag()
+                                || task.recurrence != Recurrence::None
+                                || is_overdue;
+                            let title_sz = 17.5 * self.settings.font_scale;
+                            let title_h = ui.fonts(|f| {
+                                f.layout(
+                                    task.text.clone(),
+                                    FontId::new(title_sz, FontFamily::Proportional),
+                                    p.on_surface,
+                                    title_w,
+                                )
+                                .rect
+                                .height()
+                            });
+                            let hero_top_pad = if !has_hero_badges {
+                                ((hero_cat_sz - title_h) * 0.5).max(0.0)
+                            } else {
+                                2.0
+                            };
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(title_w, hero_cat_sz),
+                                Layout::top_down(Align::LEFT),
+                                |ui| {
+                                    ui.set_width(title_w);
+                                    if hero_top_pad > 0.0 {
+                                        ui.add_space(hero_top_pad);
+                                    }
+                                    let title_rich = if task.completed {
+                                        RichText::new(&task.text)
+                                            .size(title_sz)
+                                            .strong()
+                                            .strikethrough()
+                                            .color(p.muted)
+                                    } else {
+                                        RichText::new(&task.text)
+                                            .size(title_sz)
+                                            .strong()
+                                            .color(p.on_surface)
+                                    };
+                                    ui.add(egui::Label::new(title_rich).wrap());
+
+                                    if has_hero_badges {
+                                        ui.add_space(3.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 3.0);
+                                    if let Some(ref due_str) = task.due_at {
+                                        let friendly = format_friendly_due(due_str, now);
+                                        let (bg, fg, lbl) = if task.completed {
+                                            (p.surface_container, p.muted, friendly)
+                                        } else if is_overdue {
+                                            (
+                                                p.error_container,
+                                                p.on_error_container,
+                                                format!("Overdue · {friendly}"),
+                                            )
+                                        } else {
+                                            (p.primary_container, p.on_primary_container, friendly)
+                                        };
+                                        pill_badge(ui, &lbl, bg, fg);
+                                    }
+                                    if task.has_tag() {
+                                        let (c_bg, c_fg) = p.tag_colors_for_name(
+                                            &task.category,
+                                            &self.settings.custom_tags,
+                                        );
+                                        pill_badge(ui, &task.category, c_bg, c_fg);
+                                    }
+                                    if task.recurrence != Recurrence::None {
+                                        pill_badge(
+                                            ui,
+                                            task.recurrence.short_label(),
+                                            p.surface_container,
+                                            p.on_surface_variant,
+                                        );
+                                    }
+                                    if is_overdue {
+                                        if tiny_chip(
+                                            ui,
+                                            "+15m",
+                                            p.surface_container_low,
+                                            p.on_surface,
+                                            Stroke::new(1.0_f32, p.outline_variant),
+                                        )
+                                        .clicked()
+                                        {
+                                            snooze_req = Some(15);
+                                        }
+                                            if tiny_chip(
+                                                ui,
+                                                "+1h",
+                                                p.surface_container_low,
+                                                p.on_surface,
+                                                Stroke::new(1.0_f32, p.outline_variant),
+                                            )
+                                            .clicked()
+                                            {
+                                                snooze_req = Some(60);
+                                            }
+                                        }
+                                    });
+                                    }
+                                },
+                            );
+                        });
+
+                        ui.add_space(14.0);
+
+                        // Notepad toolbar: + Image | + Link / YouTube | auto-save status & word count
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+                            if assist_chip(ui, "+ Image", p)
+                                .on_hover_text("Attach PNG, JPG, WEBP, GIF, or BMP (or drag & drop)")
+                                .clicked()
+                            {
+                                pick_image_req = true;
+                            }
+                            if tiny_chip(
+                                ui,
+                                "+ Link / YouTube",
+                                if self.show_add_link {
+                                    p.primary
+                                } else {
+                                    p.primary_container
+                                },
+                                if self.show_add_link {
+                                    p.on_primary
+                                } else {
+                                    p.on_primary_container
+                                },
+                                Stroke::NONE,
+                            )
+                            .on_hover_text("Embed a YouTube video or web link")
+                            .clicked()
+                            {
+                                self.show_add_link = !self.show_add_link;
+                                self.new_link_error = None;
+                            }
+
+                            let save_status = if self.notepad_dirty_at.is_some() {
+                                ("Saving...", p.primary)
+                            } else {
+                                ("Saved ✓", p.success)
+                            };
+                            let words = self.notepad_text.split_whitespace().count();
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!("{words}w"))
+                                        .size(11.0)
+                                        .color(p.muted),
+                                );
+                                ui.label(semibold_text(save_status.0, 11.0, save_status.1));
+                            });
+                        });
+
+                        // Inline + Link / YouTube bar
+                        if self.show_add_link {
+                            ui.add_space(7.0);
+                            Frame::NONE
+                                .fill(p.surface_container_low)
+                                .corner_radius(CornerRadius::same(12))
+                                .stroke(Stroke::new(1.0_f32, p.outline_variant))
+                                .inner_margin(Margin::same(10))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(semibold_text(
+                                        "Embed a YouTube or web link",
+                                        11.5,
+                                        p.on_surface_variant,
+                                    ));
+                                    ui.add_space(5.0);
+                                    let full_w = (ui.available_width() - 16.0).max(120.0);
+                                    Frame::NONE
+                                        .fill(p.surface_container_lowest)
+                                        .corner_radius(CornerRadius::same(9))
+                                        .stroke(Stroke::new(1.0_f32, p.outline_variant))
+                                        .inner_margin(Margin::symmetric(8, 5))
+                                        .show(ui, |ui| {
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut self.new_link_url)
+                                                    .hint_text(
+                                                        RichText::new(
+                                                            "https://youtu.be/... or any link",
+                                                        )
+                                                        .color(p.muted),
+                                                    )
+                                                    .font(FontId::new(
+                                                        12.5,
+                                                        FontFamily::Proportional,
+                                                    ))
+                                                    .desired_width(full_w)
+                                                    .frame(false),
+                                            );
+                                        });
+                                    ui.add_space(5.0);
+                                    ui.horizontal(|ui| {
+                                        let title_w = (ui.available_width() - 118.0).max(80.0);
+                                        Frame::NONE
+                                            .fill(p.surface_container_lowest)
+                                            .corner_radius(CornerRadius::same(9))
+                                            .stroke(Stroke::new(1.0_f32, p.outline_variant))
+                                            .inner_margin(Margin::symmetric(8, 5))
+                                            .show(ui, |ui| {
+                                                let resp = ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.new_link_title,
+                                                    )
+                                                    .hint_text(
+                                                        RichText::new("Optional label / title")
+                                                            .color(p.muted),
+                                                    )
+                                                    .font(FontId::new(
+                                                        12.0,
+                                                        FontFamily::Proportional,
+                                                    ))
+                                                    .desired_width(title_w)
+                                                    .frame(false),
+                                                );
+                                                if resp.lost_focus()
+                                                    && ui.input(|i| i.key_pressed(Key::Enter))
+                                                {
+                                                    add_link_req = Some((
+                                                        self.new_link_url.clone(),
+                                                        self.new_link_title.clone(),
+                                                    ));
+                                                }
+                                            });
+                                        if tiny_chip(
+                                            ui,
+                                            "Embed",
+                                            p.primary,
+                                            p.on_primary,
+                                            Stroke::NONE,
+                                        )
+                                        .clicked()
+                                        {
+                                            add_link_req = Some((
+                                                self.new_link_url.clone(),
+                                                self.new_link_title.clone(),
+                                            ));
+                                        }
+                                        if tiny_chip(
+                                            ui,
+                                            "Cancel",
+                                            p.surface_container,
+                                            p.on_surface_variant,
+                                            Stroke::NONE,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.show_add_link = false;
+                                            self.new_link_error = None;
+                                        }
+                                    });
+                                    if let Some(ref err) = self.new_link_error {
+                                        ui.add_space(4.0);
+                                        ui.label(semibold_text(err, 11.0, p.error));
+                                    }
+                                });
+                        }
+
+                        // Distraction-free Notepad writing area
+                        ui.add_space(8.0);
+                        Frame::NONE
+                            .fill(if p.dark {
+                                Color32::from_rgb(24, 27, 34)
+                            } else {
+                                Color32::from_rgb(252, 252, 249)
+                            })
+                            .corner_radius(CornerRadius::same(14))
+                            .stroke(Stroke::new(1.0_f32, p.outline_variant))
+                            .inner_margin(Margin::same(14))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                let note_resp = ui.add(
+                                    egui::TextEdit::multiline(&mut self.notepad_text)
+                                        .id_source(("ongoing_notepad_editor", id))
+                                        .hint_text(
+                                            RichText::new(
+                                                "Start writing notes, drafts, or ideas...\nTip: Paste any URL or YouTube link here to embed it below, or drag & drop an image onto this page.",
+                                            )
+                                            .color(p.muted),
+                                        )
+                                        .font(FontId::new(
+                                            13.8 * self.settings.font_scale,
+                                            FontFamily::Proportional,
+                                        ))
+                                        .desired_rows(9)
+                                        .desired_width(ui.available_width())
+                                        .frame(false),
+                                );
+                                if note_resp.changed() {
+                                    self.notepad_dirty_at = Some(Instant::now());
+                                }
+                                if note_resp.lost_focus() && self.notepad_dirty_at.is_some() {
+                                    self.notepad_dirty_at =
+                                        Some(Instant::now() - Duration::from_secs(1));
+                                }
+                            });
+
+                        // Embedded Links & YouTube cards (saved + auto-detected from notepad text)
+                        if !task.links.is_empty() || !auto_urls.is_empty() {
+                            ui.add_space(16.0);
+                            ui.horizontal(|ui| {
+                                ui.label(semibold_text(
+                                    "Embedded Links & Videos",
+                                    12.2,
+                                    p.on_surface_variant,
+                                ));
+                                pill_badge(
+                                    ui,
+                                    &format!("{}", task.links.len() + auto_urls.len()),
+                                    p.primary_container,
+                                    p.on_primary_container,
+                                );
+                            });
+                            ui.add_space(7.0);
+
+                            for link in &task.links {
+                                let (open_c, copy_c, rem_c) =
+                                    if let Some(vid) = extract_youtube_id(&link.url) {
+                                        let tex =
+                                            self.notepad_assets.get_youtube_texture(ctx, &vid);
+                                        render_youtube_embed_card(
+                                            ui,
+                                            &vid,
+                                            &link.url,
+                                            &link.title,
+                                            true,
+                                            tex.as_ref(),
+                                            p,
+                                        )
+                                    } else {
+                                        render_link_card(ui, &link.url, &link.title, true, p)
+                                    };
+                                if open_c {
+                                    open_target_req = Some(link.url.clone());
+                                }
+                                if copy_c {
+                                    copy_text_req = Some(link.url.clone());
+                                }
+                                if rem_c {
+                                    remove_link_req = Some(link.id);
+                                }
+                                ui.add_space(7.0);
+                            }
+
+                            for url in &auto_urls {
+                                let (open_c, copy_c, _) = if let Some(vid) = extract_youtube_id(url)
+                                {
+                                    let tex = self.notepad_assets.get_youtube_texture(ctx, &vid);
+                                    render_youtube_embed_card(
+                                        ui,
+                                        &vid,
+                                        url,
+                                        "",
+                                        false,
+                                        tex.as_ref(),
+                                        p,
+                                    )
+                                } else {
+                                    render_link_card(ui, url, "", false, p)
+                                };
+                                if open_c {
+                                    open_target_req = Some(url.clone());
+                                }
+                                if copy_c {
+                                    copy_text_req = Some(url.clone());
+                                }
+                                ui.add_space(7.0);
+                            }
+                        }
+
+                        // Attached Images gallery
+                        if !task.images.is_empty() {
+                            ui.add_space(12.0);
+                            ui.horizontal(|ui| {
+                                ui.label(semibold_text("Images", 12.2, p.on_surface_variant));
+                                pill_badge(
+                                    ui,
+                                    &format!("{}", task.images.len()),
+                                    p.surface_container,
+                                    p.on_surface_variant,
+                                );
+                            });
+                            ui.add_space(7.0);
+
+                            for img in &task.images {
+                                let tex = self.notepad_assets.get_image_texture(ctx, &img.file);
+                                let full_path = get_attachments_dir().join(&img.file);
+                                Frame::NONE
+                                    .fill(p.surface_container_low)
+                                    .corner_radius(CornerRadius::same(14))
+                                    .stroke(Stroke::new(1.0_f32, p.outline_variant))
+                                    .inner_margin(Margin::same(10))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        if let Some(handle) = tex {
+                                            let [tw, th] = handle.size();
+                                            let max_w = ui.available_width().max(120.0);
+                                            let scale = (max_w / (tw.max(1) as f32))
+                                                .min(260.0 / (th.max(1) as f32))
+                                                .min(1.0);
+                                            let draw_size =
+                                                Vec2::new(tw as f32 * scale, th as f32 * scale);
+                                            let resp = ui
+                                                .add(
+                                                    egui::Image::new((handle.id(), draw_size))
+                                                        .corner_radius(CornerRadius::same(10))
+                                                        .sense(Sense::click()),
+                                                )
+                                                .on_hover_cursor(CursorIcon::PointingHand)
+                                                .on_hover_text("Click to open full image");
+                                            if resp.clicked() {
+                                                open_target_req =
+                                                    Some(full_path.to_string_lossy().to_string());
+                                            }
+                                        } else {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Could not preview {}",
+                                                    img.name
+                                                ))
+                                                .size(12.0)
+                                                .color(p.error),
+                                            );
+                                        }
+                                        ui.add_space(6.0);
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&img.name)
+                                                        .size(11.5)
+                                                        .color(p.on_surface_variant),
+                                                )
+                                                .truncate(),
+                                            );
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if tiny_chip(
+                                                        ui,
+                                                        "Remove",
+                                                        p.error_container,
+                                                        p.on_error_container,
+                                                        Stroke::NONE,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        remove_image_req =
+                                                            Some((img.id, img.file.clone()));
+                                                    }
+                                                    if tiny_chip(
+                                                        ui,
+                                                        "Open",
+                                                        p.surface_container_lowest,
+                                                        p.primary,
+                                                        Stroke::new(1.0_f32, p.outline_variant),
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        open_target_req = Some(
+                                                            full_path
+                                                                .to_string_lossy()
+                                                                .to_string(),
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    });
+                                ui.add_space(7.0);
+                            }
+                        }
+
+                        // Subtasks Checklist (always available inside Ongoing notepad)
+                        let (sub_done, sub_total) = task.subtask_counts();
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            ui.label(semibold_text("Checklist", 12.2, p.on_surface_variant));
+                            if sub_total > 0 {
+                                let (sbg, sfg) = if sub_done == sub_total {
+                                    (p.success_container, p.success)
+                                } else {
+                                    (p.surface_container, p.on_surface_variant)
+                                };
+                                pill_badge(ui, &format!("{sub_done}/{sub_total}"), sbg, sfg);
+                            }
+                        });
+                        ui.add_space(6.0);
+
+                        for sub in &task.subtasks {
+                            ui.horizontal(|ui| {
+                                let mut sc = sub.completed;
+                                if ui.checkbox(&mut sc, "").changed() {
+                                    subtask_toggle = Some((sub.id, sc));
+                                }
+                                let txt = if sub.completed {
+                                    RichText::new(&sub.text)
+                                        .size(13.0 * self.settings.font_scale)
+                                        .strikethrough()
+                                        .color(p.muted)
+                                } else {
+                                    RichText::new(&sub.text)
+                                        .size(13.0 * self.settings.font_scale)
+                                        .color(p.on_surface)
+                                };
+                                ui.add(egui::Label::new(txt).wrap());
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if icon_button(
+                                        ui,
+                                        Icon::Close,
+                                        20.0,
+                                        p.muted,
+                                        p.error_container,
+                                        card_fill,
+                                        "Remove subtask",
+                                    )
+                                    .clicked()
+                                    {
+                                        subtask_delete = Some(sub.id);
+                                    }
+                                });
+                            });
+                            ui.add_space(3.0);
+                        }
+
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            let input_w = (ui.available_width() - 62.0).max(100.0);
+                            Frame::NONE
+                                .fill(p.surface_container_low)
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::symmetric(10, 6))
+                                .show(ui, |ui| {
+                                    let resp = ui.add(
+                                        egui::TextEdit::singleline(&mut self.current_subtask_draft)
+                                            .hint_text(
+                                                RichText::new("Add a subtask step...")
+                                                    .color(p.muted),
+                                            )
+                                            .font(FontId::new(12.5, FontFamily::Proportional))
+                                            .desired_width(input_w - 20.0)
+                                            .frame(false),
+                                    );
+                                    if resp.lost_focus()
+                                        && ui.input(|i| i.key_pressed(Key::Enter))
+                                    {
+                                        let t = self.current_subtask_draft.trim().to_string();
+                                        if !t.is_empty() {
+                                            subtask_add = Some(t);
+                                        }
+                                    }
+                                });
+                            if tiny_chip(
+                                ui,
+                                "Add",
+                                p.primary_container,
+                                p.on_primary_container,
+                                Stroke::NONE,
+                            )
+                            .clicked()
+                            {
+                                let t = self.current_subtask_draft.trim().to_string();
+                                if !t.is_empty() {
+                                    subtask_add = Some(t);
+                                }
+                            }
+                        });
+                    });
+            });
+
+        // Apply deferred actions cleanly
+        if pick_image_req {
+            let hwnd = self
+                .shared
+                .lock()
+                .map(|s| s.hwnd.load(Ordering::Relaxed))
+                .unwrap_or(0);
+            if let Some(chosen) = win_util::pick_image_file(hwnd) {
+                self.attach_image_from_path(id, &chosen);
+            }
+        }
+        if let Some((img_id, file)) = remove_image_req {
+            if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+                t.images.retain(|im| im.id != img_id);
+            }
+            self.notepad_assets.evict_image(&file);
+            delete_attachment_file(&file);
+            self.persist_tasks();
+            self.show_toast("Image removed", None);
+        }
+        if let Some((raw_url, raw_title)) = add_link_req {
+            match normalize_url(&raw_url) {
+                Some(url) => {
+                    if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+                        t.links.push(TaskLink {
+                            id: next_id(),
+                            url,
+                            title: raw_title.trim().to_string(),
+                        });
+                    }
+                    self.new_link_url.clear();
+                    self.new_link_title.clear();
+                    self.new_link_error = None;
+                    self.show_add_link = false;
+                    self.persist_tasks();
+                    self.show_toast("Link embedded", None);
+                }
+                None => {
+                    self.new_link_error =
+                        Some("Enter a valid URL (e.g. https://youtu.be/...)".to_string());
+                }
+            }
+        }
+        if let Some(link_id) = remove_link_req {
+            if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+                t.links.retain(|l| l.id != link_id);
+            }
+            self.persist_tasks();
+            self.show_toast("Link removed", None);
+        }
+        if let Some(target) = open_target_req {
+            win_util::open_url_or_file(&target);
+        }
+        if let Some(text) = copy_text_req {
+            ctx.copy_text(text);
+            self.show_toast("Link copied", None);
+        }
+        if go_back {
+            self.flush_notepad_save();
+            if self.editing_id == Some(id) {
+                self.cancel_edit();
+            }
+            self.active_tab = AppTab::Tasks;
+        }
+        if let Some((sid, sc)) = subtask_toggle {
+            if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+                if let Some(s) = t.subtasks.iter_mut().find(|s| s.id == sid) {
+                    s.completed = sc;
+                }
+            }
+            self.persist_tasks();
+        }
+        if let Some(sid) = subtask_delete {
+            if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+                t.subtasks.retain(|s| s.id != sid);
+            }
+            self.persist_tasks();
+        }
+        if let Some(text) = subtask_add {
+            if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+                t.subtasks.push(Subtask {
+                    id: next_id(),
+                    text,
+                    completed: false,
+                });
+            }
+            self.current_subtask_draft.clear();
+            self.persist_tasks();
+        }
+        if let Some(checked) = toggle_req {
+            self.toggle_task(ctx, id, checked, now);
+        }
+        if let Some(mins) = snooze_req {
+            if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+                t.due_at = Some(
+                    (now + ChronoDuration::minutes(mins))
+                        .format(DUE_FORMAT)
+                        .to_string(),
+                );
+                t.notified = false;
+                self.persist_tasks();
+            }
+        }
+        if commit_edit_req {
+            self.commit_active_edit();
+        }
+        if cancel_edit_req {
+            self.cancel_edit();
+        }
+        if edit_req {
+            if let Some(t) = self.tasks.iter().find(|t| t.id == id).cloned() {
+                self.begin_edit(&t);
+            }
+        }
+        if delete_req {
+            self.delete_task(id);
+        }
     }
 
     fn commit_active_edit(&mut self) {
@@ -2574,6 +3772,10 @@ impl TodoApp {
             task.category = self.editing_category.clone();
             task.recurrence = self.editing_recurrence;
             task.notes = self.editing_notes.trim().to_string();
+            if self.current_task_id == Some(id) {
+                self.notepad_text = task.notes.clone();
+                self.notepad_dirty_at = None;
+            }
         }
 
         self.persist_tasks();
@@ -3283,6 +4485,8 @@ fn spawn_recurrence_if_needed(task: &Task, now: NaiveDateTime) -> Option<(Task, 
                     completed: false,
                 })
                 .collect(),
+            images: Vec::new(),
+            links: Vec::new(),
         },
         msg,
     ))

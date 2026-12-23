@@ -146,6 +146,22 @@ pub struct Subtask {
     pub completed: bool,
 }
 
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct TaskImage {
+    pub id: u128,
+    pub name: String,
+    /// Filename stored inside `%LOCALAPPDATA%\RustTodo\attachments\`
+    pub file: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct TaskLink {
+    pub id: u128,
+    pub url: String,
+    #[serde(default)]
+    pub title: String,
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Task {
     pub id: u128,
@@ -166,6 +182,10 @@ pub struct Task {
     pub notes: String,
     #[serde(default)]
     pub subtasks: Vec<Subtask>,
+    #[serde(default)]
+    pub images: Vec<TaskImage>,
+    #[serde(default)]
+    pub links: Vec<TaskLink>,
 }
 
 impl Task {
@@ -447,6 +467,162 @@ pub fn import_backup_file(path: &PathBuf) -> Result<Vec<Task>, String> {
     serde_json::from_str::<Vec<Task>>(trimmed).map_err(|e| format!("Invalid backup JSON: {e}"))
 }
 
+pub fn get_attachments_dir() -> PathBuf {
+    get_data_dir().join("attachments")
+}
+
+pub fn get_cache_dir() -> PathBuf {
+    get_data_dir().join("cache")
+}
+
+pub fn is_supported_image_path(path: &std::path::Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .as_deref(),
+        Some("png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp")
+    )
+}
+
+pub fn copy_image_into_attachments(
+    src: &std::path::Path,
+    task_id: u128,
+    img_id: u128,
+) -> Result<TaskImage, String> {
+    if !is_supported_image_path(src) {
+        return Err("Unsupported image type (use PNG, JPG, WEBP, GIF, or BMP)".to_string());
+    }
+    let dir = get_attachments_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("Cannot create attachments folder: {e}"))?;
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| "png".to_string());
+    let name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("image")
+        .to_string();
+    let file = format!("{task_id}-{img_id}.{ext}");
+    let dest = dir.join(&file);
+    fs::copy(src, &dest).map_err(|e| format!("Failed to copy image: {e}"))?;
+    Ok(TaskImage {
+        id: img_id,
+        name,
+        file,
+    })
+}
+
+pub fn delete_attachment_file(file: &str) {
+    let p = get_attachments_dir().join(file);
+    let _ = fs::remove_file(p);
+}
+
+pub fn normalize_url(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() || t.chars().any(|c| c.is_whitespace()) {
+        return None;
+    }
+    let candidate = if t.starts_with("https://") || t.starts_with("http://") {
+        t.to_string()
+    } else if t.contains('.') {
+        format!("https://{t}")
+    } else {
+        return None;
+    };
+    let rest = candidate
+        .strip_prefix("https://")
+        .or_else(|| candidate.strip_prefix("http://"))?;
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if host.is_empty() || !host.contains('.') {
+        return None;
+    }
+    Some(candidate)
+}
+
+pub fn url_domain(url: &str) -> String {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    host.strip_prefix("www.")
+        .or_else(|| host.strip_prefix("m."))
+        .unwrap_or(host)
+        .to_ascii_lowercase()
+}
+
+fn is_valid_yt_id(s: &str) -> bool {
+    s.len() == 11
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn extract_youtube_id(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    let (host_raw, path_and_query) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx + 1..]),
+        None => return None,
+    };
+    let host = host_raw.to_ascii_lowercase();
+
+    if host == "youtu.be" || host == "www.youtu.be" {
+        let id = path_and_query.split(['?', '#', '/']).next().unwrap_or("");
+        return is_valid_yt_id(id).then(|| id.to_string());
+    }
+
+    if host == "youtube.com"
+        || host == "www.youtube.com"
+        || host == "m.youtube.com"
+        || host == "music.youtube.com"
+        || host == "youtube-nocookie.com"
+        || host == "www.youtube-nocookie.com"
+    {
+        for prefix in ["shorts/", "embed/", "live/", "v/"] {
+            if let Some(after) = path_and_query.strip_prefix(prefix) {
+                let id = after.split(['?', '#', '/', '&']).next().unwrap_or("");
+                if is_valid_yt_id(id) {
+                    return Some(id.to_string());
+                }
+            }
+        }
+        if let Some(q_idx) = path_and_query.find('?') {
+            let query = path_and_query[q_idx + 1..].split('#').next().unwrap_or("");
+            for pair in query.split('&') {
+                if let Some(v) = pair.strip_prefix("v=") {
+                    let id = &v[..v.len().min(11)];
+                    if is_valid_yt_id(id) {
+                        return Some(id.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+pub fn extract_urls_from_text(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for token in text.split_whitespace() {
+        let trimmed = token
+            .trim_start_matches(['(', '[', '{', '<', '"', '\''])
+            .trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}', '>', '"', '\'']);
+        if (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+            && normalize_url(trimmed).is_some()
+            && !out.iter().any(|u: &String| u.eq_ignore_ascii_case(trimmed))
+        {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -511,5 +687,38 @@ mod tests {
         s.record_completion(d3);
         assert_eq!(s.streak_days, 3);
         assert_eq!(s.completed_this_week(d3), 4);
+    }
+
+    #[test]
+    fn parses_youtube_ids_and_urls() {
+        assert_eq!(
+            extract_youtube_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=12s").as_deref(),
+            Some("dQw4w9WgXcQ")
+        );
+        assert_eq!(
+            extract_youtube_id("https://youtu.be/dQw4w9WgXcQ?si=abc").as_deref(),
+            Some("dQw4w9WgXcQ")
+        );
+        assert_eq!(
+            extract_youtube_id("https://www.youtube.com/shorts/dQw4w9WgXcQ").as_deref(),
+            Some("dQw4w9WgXcQ")
+        );
+        assert_eq!(
+            extract_youtube_id("https://www.youtube.com/embed/dQw4w9WgXcQ").as_deref(),
+            Some("dQw4w9WgXcQ")
+        );
+        assert_eq!(extract_youtube_id("https://example.com/watch?v=dQw4w9WgXcQ"), None);
+        assert_eq!(
+            normalize_url("youtu.be/dQw4w9WgXcQ").as_deref(),
+            Some("https://youtu.be/dQw4w9WgXcQ")
+        );
+        let urls = extract_urls_from_text("Check (https://youtu.be/dQw4w9WgXcQ), and https://rust-lang.org.");
+        assert_eq!(
+            urls,
+            vec![
+                "https://youtu.be/dQw4w9WgXcQ".to_string(),
+                "https://rust-lang.org".to_string()
+            ]
+        );
     }
 }
