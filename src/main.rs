@@ -136,6 +136,7 @@ struct TodoApp {
     new_category: String,
     new_recurrence: Recurrence,
     new_notes: String,
+    show_composer: bool,
     show_composer_notes: bool,
     composer_focus_requested: bool,
     picker: DatePickerState,
@@ -318,6 +319,7 @@ impl TodoApp {
             new_category: String::new(),
             new_recurrence: Recurrence::None,
             new_notes: String::new(),
+            show_composer: false,
             show_composer_notes: false,
             composer_focus_requested: false,
             picker: DatePickerState::from_now(),
@@ -371,6 +373,7 @@ impl TodoApp {
             if state.hotkey_focus_composer {
                 state.hotkey_focus_composer = false;
                 self.active_tab = AppTab::Tasks;
+                self.show_composer = true;
                 self.composer_focus_requested = true;
             }
         }
@@ -523,6 +526,7 @@ impl TodoApp {
         self.new_recurrence = Recurrence::None;
         self.show_composer_notes = false;
         self.picker.open = false;
+        self.show_composer = false;
 
         if self.settings.notifications_enabled {
             let body = match &due_at {
@@ -995,57 +999,109 @@ impl eframe::App for TodoApp {
                     ui.add_space(10.0);
                 }
 
-                // Workspace tabs: Tasks | Ongoing
+                // Workspace tabs: Tasks | Ongoing + right-aligned Add Task (+) icon button
                 let has_current = self
                     .current_task_id
                     .is_some_and(|cid| self.tasks.iter().any(|t| t.id == cid));
-                Frame::NONE
-                    .fill(p.surface_container_low)
-                    .corner_radius(CornerRadius::same(14))
-                    .inner_margin(Margin::same(3))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 3.0;
-                            let tabs = [
-                                (AppTab::Tasks, "Tasks".to_string()),
-                                (
-                                    AppTab::CurrentTask,
-                                    if has_current {
-                                        "Ongoing •".to_string()
-                                    } else {
-                                        "Ongoing".to_string()
-                                    },
-                                ),
-                            ];
-                            for (tab, label) in tabs {
-                                let selected = self.active_tab == tab;
-                                let (bg, fg, border) = if selected {
+                ui.horizontal(|ui| {
+                    Frame::NONE
+                        .fill(p.surface_container_low)
+                        .corner_radius(CornerRadius::same(14))
+                        .inner_margin(Margin::same(3))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                let tabs = [
+                                    (AppTab::Tasks, "Tasks".to_string()),
                                     (
-                                        p.surface_container_lowest,
-                                        p.on_surface,
-                                        Stroke::new(0.8_f32, p.outline_variant),
-                                    )
-                                } else {
-                                    (Color32::TRANSPARENT, p.on_surface_variant, Stroke::NONE)
-                                };
-                                let btn = egui::Button::new(semibold_text(&label, 12.2, fg))
-                                    .fill(bg)
-                                    .stroke(border)
-                                    .corner_radius(CornerRadius::same(11))
-                                    .min_size(Vec2::new(88.0, 26.0));
-                                if ui
-                                    .add(btn)
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .clicked()
-                                {
-                                    if tab == AppTab::Tasks {
-                                        self.flush_notepad_save();
+                                        AppTab::CurrentTask,
+                                        if has_current {
+                                            "Ongoing •".to_string()
+                                        } else {
+                                            "Ongoing".to_string()
+                                        },
+                                    ),
+                                ];
+                                for (tab, label) in tabs {
+                                    let selected = self.active_tab == tab;
+                                    let (bg, fg, border) = if selected {
+                                        (
+                                            p.surface_container_lowest,
+                                            p.on_surface,
+                                            Stroke::new(0.8_f32, p.outline_variant),
+                                        )
+                                    } else {
+                                        (Color32::TRANSPARENT, p.on_surface_variant, Stroke::NONE)
+                                    };
+                                    let btn = egui::Button::new(semibold_text(&label, 12.2, fg))
+                                        .fill(bg)
+                                        .stroke(border)
+                                        .corner_radius(CornerRadius::same(11))
+                                        .min_size(Vec2::new(88.0, 26.0));
+                                    if ui
+                                        .add(btn)
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        if tab == AppTab::Tasks {
+                                            self.flush_notepad_save();
+                                        }
+                                        self.active_tab = tab;
                                     }
-                                    self.active_tab = tab;
                                 }
-                            }
+                            });
                         });
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (fab_r, fab_resp) =
+                            ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
+                        let fab_bg = if self.show_composer {
+                            p.primary_container
+                        } else if fab_resp.hovered() {
+                            p.primary.gamma_multiply(0.9)
+                        } else {
+                            p.primary
+                        };
+                        let fab_fg = if self.show_composer {
+                            p.on_primary_container
+                        } else {
+                            p.on_primary
+                        };
+                        ui.painter().circle_filled(fab_r.center(), 16.0, fab_bg);
+                        if self.show_composer {
+                            paint_icon(ui.painter(), Icon::Close, fab_r.center(), fab_fg, fab_bg);
+                        } else {
+                            let c = fab_r.center();
+                            let s = Stroke::new(2.2_f32, fab_fg);
+                            ui.painter().line_segment(
+                                [Pos2::new(c.x - 6.0, c.y), Pos2::new(c.x + 6.0, c.y)],
+                                s,
+                            );
+                            ui.painter().line_segment(
+                                [Pos2::new(c.x, c.y - 6.0), Pos2::new(c.x, c.y + 6.0)],
+                                s,
+                            );
+                        }
+                        if fab_resp
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text(if self.show_composer {
+                                "Close add task menu (Esc)"
+                            } else {
+                                "Add task (Ctrl+Shift+Space)"
+                            })
+                            .clicked()
+                        {
+                            self.show_composer = !self.show_composer;
+                            if self.show_composer {
+                                self.active_tab = AppTab::Tasks;
+                                self.composer_focus_requested = true;
+                            } else {
+                                self.input_error = None;
+                                self.picker.open = false;
+                            }
+                        }
                     });
+                });
 
                 ui.add_space(10.0);
 
@@ -1054,21 +1110,29 @@ impl eframe::App for TodoApp {
                     return;
                 }
 
-                self.render_composer_card(ui, now, &p);
+                if self.show_composer {
+                    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                        self.show_composer = false;
+                        self.input_error = None;
+                        self.picker.open = false;
+                    } else {
+                        self.render_composer_card(ui, now, &p);
 
-                if let Some(ref err) = self.input_error {
-                    ui.add_space(7.0);
-                    Frame::NONE
-                        .fill(p.error_container)
-                        .corner_radius(CornerRadius::same(12))
-                        .inner_margin(Margin::symmetric(12, 7))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(semibold_text(err, 12.0, p.on_error_container));
-                        });
+                        if let Some(ref err) = self.input_error {
+                            ui.add_space(7.0);
+                            Frame::NONE
+                                .fill(p.error_container)
+                                .corner_radius(CornerRadius::same(12))
+                                .inner_margin(Margin::symmetric(12, 7))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(semibold_text(err, 12.0, p.on_error_container));
+                                });
+                        }
+
+                        ui.add_space(10.0);
+                    }
                 }
-
-                ui.add_space(10.0);
 
                 // Search + Sort row
                 ui.horizontal(|ui| {
@@ -1755,6 +1819,9 @@ impl TodoApp {
                     if primary_pill_button(ui, "+  Add", btn_w, 34.0, p).clicked() || enter_pressed
                     {
                         self.add_task(now);
+                        if !self.show_composer {
+                            return;
+                        }
                         if let Some(id) = task_edit_id {
                             ui.memory_mut(|m| m.request_focus(id));
                         }
