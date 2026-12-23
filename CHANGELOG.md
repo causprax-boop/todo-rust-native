@@ -2,6 +2,16 @@
 
 All notable changes to **Tasks (`todo-rust-native`)** are documented in this file.
 
+## [0.3.0] - 2026-12-23
+
+### Added
+- **Kanban Board view** with **List | Board** switcher in the header (persisted in `settings.json`).
+- Three columns: **To Do**, **In Progress**, and **Done** with color-coded header dots and live count badges.
+- Drag-and-drop cards between columns with floating preview and drop-zone highlighting, plus one-click `<-` / `->` move buttons.
+- Inline quick-add (`+`) directly inside **To Do** and **In Progress** columns.
+- Smart viewport resizing when switching between **Board** (`960×740`) and **List** (`540×720`) views.
+- Backward-compatible `TaskStatus` field (`Todo` / `InProgress` / `Done`) with **In Progress** pill badge synced across both List and Board views.
+
 ## [0.2.0] - 2026-12-23
 
 ### Added

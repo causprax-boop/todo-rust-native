@@ -2,8 +2,9 @@
 
 A fast, lightweight, pure-Rust Windows desktop to-do app styled with **Material Design 3** and native **Segoe UI / Cascadia Mono** typography.
 
-## Features (v0.2.0)
+## Features (v0.3.0)
 
+- **Kanban Board & List views:** Toggle between **List** and a 3-column **Board** (**To Do**, **In Progress**, **Done**) with drag-and-drop, floating preview cards, one-click `<-` / `->` move buttons, and inline column quick-add (`+`).
 - **System tray & background reminders:** Closing the window keeps the app running in the tray (right-click **Open Tasks / Quit**, left-click to restore). Due-time notifications fire every 5 seconds even while hidden.
 - **Start at Windows login & start minimized:** Optional `--minimized` auto-launch argument so it opens quietly in the tray when you sign in.
 - **Visual date & time picker + quick presets:** Clickable calendar grid, hour/minute steppers, plus **+1m**, **+1h**, **6 PM**, and **Tomorrow 9 AM** presets.

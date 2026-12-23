@@ -162,11 +162,53 @@ impl AccentColor {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TaskStatus {
+    #[default]
+    Todo,
+    InProgress,
+    Done,
+}
+
+impl TaskStatus {
+    pub const ALL: [TaskStatus; 3] = [
+        TaskStatus::Todo,
+        TaskStatus::InProgress,
+        TaskStatus::Done,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TaskStatus::Todo => "To Do",
+            TaskStatus::InProgress => "In Progress",
+            TaskStatus::Done => "Done",
+        }
+    }
+
+    pub fn prev(self) -> Option<TaskStatus> {
+        match self {
+            TaskStatus::Todo => None,
+            TaskStatus::InProgress => Some(TaskStatus::Todo),
+            TaskStatus::Done => Some(TaskStatus::InProgress),
+        }
+    }
+
+    pub fn next(self) -> Option<TaskStatus> {
+        match self {
+            TaskStatus::Todo => Some(TaskStatus::InProgress),
+            TaskStatus::InProgress => Some(TaskStatus::Done),
+            TaskStatus::Done => None,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Task {
     pub id: u128,
     pub text: String,
     pub completed: bool,
+    #[serde(default)]
+    pub status: Option<TaskStatus>,
     #[serde(default)]
     pub due_at: Option<String>,
     #[serde(default)]
@@ -181,6 +223,26 @@ pub struct Task {
     pub notes: String,
 }
 
+impl Task {
+    pub fn effective_status(&self) -> TaskStatus {
+        match self.status {
+            Some(s) => s,
+            None => {
+                if self.completed {
+                    TaskStatus::Done
+                } else {
+                    TaskStatus::Todo
+                }
+            }
+        }
+    }
+
+    pub fn set_status(&mut self, status: TaskStatus) {
+        self.status = Some(status);
+        self.completed = status == TaskStatus::Done;
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct UiSettings {
@@ -189,6 +251,7 @@ pub struct UiSettings {
     pub close_to_tray: bool,
     pub start_minimized: bool,
     pub notifications_enabled: bool,
+    pub kanban_view: bool,
 }
 
 impl Default for UiSettings {
@@ -199,6 +262,7 @@ impl Default for UiSettings {
             close_to_tray: true,
             start_minimized: false,
             notifications_enabled: true,
+            kanban_view: false,
         }
     }
 }
