@@ -2,6 +2,15 @@
 
 All notable changes to **Tasks (`todo-rust-native`)** are documented in this file.
 
+## [0.4.0] - 2026-12-23
+
+### Changed
+- **Redesigned into two separate, dedicated workspaces:**
+  - **To-Do List page:** Clean, focused single-column task manager (`560×740`) with full composer, progress bar, search, sort, filters, and tags — zero Kanban clutter.
+  - **Kanban Board page:** Full-height, spacious 3-column board (`1080×720`) with its own slim toolbar (board search, tag filters, sort, `+ New Card` toggle), colored column top accent bars, generous card padding, subtle hover borders, smooth drag-and-drop reordering, WIP indicator, quick-add inside **To Do** / **In Progress**, and **Clear** inside **Done**.
+- **Top navigation tabs (`To-Do List` | `Kanban Board`)** cleanly switch workspaces (also via `Ctrl+B`), sharing the exact same `tasks.json` data.
+- **Reliable Win32 window resizing (`SetWindowPos`):** Switching between **To-Do List** and **Kanban Board** (and launching directly into either) now resizes the window reliably to proper dimensions (scaled by DPI and clamped to screen size), fixing cramped Kanban columns.
+
 ## [0.3.2] - 2026-12-23
 
 ### Fixed

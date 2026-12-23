@@ -1,6 +1,6 @@
 ; Inno Setup script for Tasks (todo-rust-native)
 #define MyAppName "Tasks"
-#define MyAppVersion "0.3.2"
+#define MyAppVersion "0.4.0"
 #define MyAppPublisher "causprax-boop"
 #define MyAppURL "https://github.com/causprax-boop/todo-rust-native"
 #define MyAppExeName "todo-rust-native.exe"

@@ -1,6 +1,6 @@
 [package]
 name = "todo-rust-native"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2021"
 description = "Material Design 3 pure-Rust Windows Tasks app with Kanban board, system tray, reminders, recurrence, priorities, and search."
 

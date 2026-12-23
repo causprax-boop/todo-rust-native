@@ -327,14 +327,20 @@ impl TodoApp {
         }
         self.dragging_task_id = None;
         self.kanban_quick_add_col = None;
+        self.composer_expanded_board = false;
         self.update_settings(ctx, |s| s.kanban_view = kanban);
 
-        let cur_w = ctx.screen_rect().width();
-        if kanban && cur_w < 880.0 {
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(980.0, 740.0)));
-        } else if !kanban && cur_w > 720.0 {
-            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(540.0, 720.0)));
-        }
+        let hwnd = self
+            .shared
+            .lock()
+            .map(|s| s.hwnd.load(Ordering::Relaxed))
+            .unwrap_or(0);
+        let (target_w, target_h) = if kanban {
+            (1080.0, 720.0)
+        } else {
+            (560.0, 740.0)
+        };
+        win_util::set_window_size(hwnd, target_w, target_h, ctx.pixels_per_point());
     }
 
     fn sync_autostart(&mut self, enabled: bool, start_minimized: bool) -> bool {
@@ -669,50 +675,59 @@ impl eframe::App for TodoApp {
                 });
             });
 
-        egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(p.surface).inner_margin(Margin {
-                left: 22,
-                right: 22,
-                top: 16,
-                bottom: 4,
-            }))
+        // Top Navigation Bar — clearly separates To-Do List and Kanban Board workspaces
+        egui::TopBottomPanel::top("workspace_nav")
+            .frame(
+                Frame::NONE
+                    .fill(p.surface_container_lowest)
+                    .inner_margin(Margin::symmetric(20, 10))
+                    .stroke(Stroke::new(1.0_f32, p.divider)),
+            )
+            .show_separator_line(false)
             .show(ctx, |ui| {
-                // Header
                 ui.horizontal(|ui| {
                     let (logo_rect, _) =
-                        ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
+                        ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
                     paint_brand_badge(ui.painter(), logo_rect, p.primary, p.on_primary);
+                    ui.add_space(2.0);
+                    ui.label(bold_text("Tasks", 18.0, p.on_surface));
+                    ui.add_space(12.0);
 
-                    ui.add_space(4.0);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.label(bold_text("Tasks", 23.0, p.on_surface));
-                        let subtitle = if total == 0 {
-                            "Organize your day".to_string()
-                        } else if active == 0 {
-                            "All caught up — nice work!".to_string()
-                        } else {
-                            format!("{active} active  ·  {completed} of {total} done")
-                        };
-                        ui.label(
-                            RichText::new(subtitle)
-                                .size(12.2)
-                                .color(p.on_surface_variant),
-                        );
-                    });
+                    // Distinct workspace tabs: To-Do List | Kanban Board
+                    Frame::NONE
+                        .fill(p.surface_container_low)
+                        .corner_radius(CornerRadius::same(16))
+                        .inner_margin(Margin::same(3))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                if view_tab(ui, "To-Do List", !self.settings.kanban_view, &p)
+                                    .on_hover_text("Dedicated To-Do List workspace (Ctrl+B)")
+                                    .clicked()
+                                {
+                                    self.set_view_mode(ctx, false);
+                                }
+                                if view_tab(ui, "Kanban Board", self.settings.kanban_view, &p)
+                                    .on_hover_text("Dedicated Kanban Board workspace (Ctrl+B)")
+                                    .clicked()
+                                {
+                                    self.set_view_mode(ctx, true);
+                                }
+                            });
+                        });
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if icon_button(
                             ui,
                             Icon::Settings,
-                            34.0,
+                            32.0,
                             if self.show_settings {
                                 p.primary
                             } else {
                                 p.on_surface_variant
                             },
                             p.surface_container,
-                            p.surface,
+                            p.surface_container_lowest,
                             "Settings",
                         )
                         .clicked()
@@ -727,10 +742,10 @@ impl eframe::App for TodoApp {
                             } else {
                                 Icon::Moon
                             },
-                            34.0,
+                            32.0,
                             p.on_surface_variant,
                             p.surface_container,
-                            p.surface,
+                            p.surface_container_lowest,
                             if self.settings.dark_mode {
                                 "Switch to Light mode"
                             } else {
@@ -742,153 +757,296 @@ impl eframe::App for TodoApp {
                             let next = !self.settings.dark_mode;
                             self.update_settings(ctx, |s| s.dark_mode = next);
                         }
+                    });
+                });
+            });
 
+        egui::CentralPanel::default()
+            .frame(Frame::NONE.fill(p.surface).inner_margin(Margin {
+                left: 20,
+                right: 20,
+                top: 14,
+                bottom: 4,
+            }))
+            .show(ctx, |ui| {
+                // Settings card (shared across both workspaces)
+                if self.show_settings {
+                    self.render_settings_card(ui, ctx, &p);
+                    ui.add_space(12.0);
+                }
+
+                let query_lower = self.search_query.trim().to_lowercase();
+
+                if self.settings.kanban_view {
+                    // ========================================================
+                    // WORKSPACE 2: Dedicated Full-Height Kanban Board
+                    // ========================================================
+                    ui.horizontal(|ui| {
+                        ui.label(bold_text("Board", 20.0, p.on_surface));
                         ui.add_space(4.0);
-                        // List | Board segmented toggle
-                        Frame::NONE
-                            .fill(p.surface_container_low)
-                            .corner_radius(CornerRadius::same(16))
-                            .inner_margin(Margin::same(3))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 2.0;
-                                    if view_tab(ui, "Board", self.settings.kanban_view, &p)
-                                        .on_hover_text("Kanban Board (Ctrl+B)")
-                                        .clicked()
-                                    {
-                                        self.set_view_mode(ctx, true);
+                        pill_badge(
+                            ui,
+                            &format!("{active} active · {completed} done"),
+                            p.surface_container_low,
+                            p.on_surface_variant,
+                        );
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let new_card_lbl = if self.composer_expanded_board {
+                                "Close"
+                            } else {
+                                "+  New Card"
+                            };
+                            if primary_pill_button(ui, new_card_lbl, 96.0, 32.0, &p).clicked() {
+                                self.composer_expanded_board = !self.composer_expanded_board;
+                            }
+
+                            ui.add_space(6.0);
+                            egui::ComboBox::from_id_salt("board_sort_order")
+                                .width(104.0)
+                                .selected_text(semibold_text(
+                                    self.sort_order.label(),
+                                    12.0,
+                                    p.on_surface,
+                                ))
+                                .show_ui(ui, |ui| {
+                                    for opt in [
+                                        SortOrder::Manual,
+                                        SortOrder::DueSoon,
+                                        SortOrder::PriorityHigh,
+                                        SortOrder::Newest,
+                                    ] {
+                                        ui.selectable_value(&mut self.sort_order, opt, opt.label());
                                     }
-                                    if view_tab(ui, "List", !self.settings.kanban_view, &p)
-                                        .on_hover_text("List View (Ctrl+B)")
+                                });
+
+                            ui.add_space(6.0);
+                            Frame::NONE
+                                .fill(p.surface_container_lowest)
+                                .corner_radius(CornerRadius::same(13))
+                                .stroke(Stroke::new(1.0_f32, p.outline_variant))
+                                .inner_margin(Margin::symmetric(10, 5))
+                                .show(ui, |ui| {
+                                    ui.set_width(180.0);
+                                    ui.horizontal(|ui| {
+                                        let (ic_rect, _) = ui.allocate_exact_size(
+                                            Vec2::splat(15.0),
+                                            Sense::hover(),
+                                        );
+                                        paint_icon(
+                                            ui.painter(),
+                                            Icon::Search,
+                                            ic_rect.center(),
+                                            p.muted,
+                                            p.surface_container_lowest,
+                                        );
+                                        let clear_space = if self.search_query.is_empty() {
+                                            0.0
+                                        } else {
+                                            22.0
+                                        };
+                                        let sr = ui.add(
+                                            egui::TextEdit::singleline(&mut self.search_query)
+                                                .hint_text(
+                                                    RichText::new("Search board...")
+                                                        .color(p.muted),
+                                                )
+                                                .font(FontId::new(12.5, FontFamily::Proportional))
+                                                .desired_width(
+                                                    (ui.available_width() - clear_space).max(60.0),
+                                                )
+                                                .frame(false),
+                                        );
+                                        if self.search_focus_requested {
+                                            self.search_focus_requested = false;
+                                            sr.request_focus();
+                                        }
+                                        if !self.search_query.is_empty()
+                                            && icon_button(
+                                                ui,
+                                                Icon::Close,
+                                                18.0,
+                                                p.muted,
+                                                p.surface_container,
+                                                p.surface_container_lowest,
+                                                "Clear search",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.search_query.clear();
+                                        }
+                                    });
+                                });
+                        });
+                    });
+
+                    // Optional expanded card creator when "+ New Card" clicked
+                    if self.composer_expanded_board {
+                        ui.add_space(10.0);
+                        self.render_composer_card(ui, now, false, &p);
+                        if let Some(ref err) = self.input_error {
+                            ui.add_space(6.0);
+                            Frame::NONE
+                                .fill(p.error_container)
+                                .corner_radius(CornerRadius::same(12))
+                                .inner_margin(Margin::symmetric(12, 7))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(semibold_text(err, 12.0, p.on_error_container));
+                                });
+                        }
+                    }
+
+                    // Tag chips row if any tags exist
+                    if has_categorized {
+                        ui.add_space(8.0);
+                        self.render_category_chips(ui, &p);
+                    }
+
+                    ui.add_space(12.0);
+                    self.render_kanban_board(ui, ctx, now, &query_lower, &p);
+                } else {
+                    // ========================================================
+                    // WORKSPACE 1: Dedicated Clean To-Do List
+                    // ========================================================
+                    ui.horizontal(|ui| {
+                        ui.label(bold_text("To-Do List", 20.0, p.on_surface));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let subtitle = if total == 0 {
+                                "Organize your day".to_string()
+                            } else if active == 0 {
+                                "All caught up!".to_string()
+                            } else {
+                                format!("{active} active  ·  {completed} of {total} done")
+                            };
+                            ui.label(
+                                RichText::new(subtitle)
+                                    .size(12.5)
+                                    .color(p.on_surface_variant),
+                            );
+                        });
+                    });
+
+                    // Thin progress bar
+                    ui.add_space(8.0);
+                    let progress = if total == 0 {
+                        0.0_f32
+                    } else {
+                        completed as f32 / total as f32
+                    };
+                    let (bar_rect, _) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), 5.0),
+                        Sense::hover(),
+                    );
+                    ui.painter()
+                        .rect_filled(bar_rect, CornerRadius::same(3), p.surface_container);
+                    if progress > 0.0 {
+                        let fill_w = (bar_rect.width() * progress).max(6.0);
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height())),
+                            CornerRadius::same(3),
+                            if active == 0 { p.success } else { p.primary },
+                        );
+                    }
+
+                    ui.add_space(12.0);
+
+                    // Full To-Do Composer
+                    self.render_composer_card(ui, now, false, &p);
+
+                    if let Some(ref err) = self.input_error {
+                        ui.add_space(8.0);
+                        Frame::NONE
+                            .fill(p.error_container)
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::symmetric(12, 7))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(semibold_text(err, 12.0, p.on_error_container));
+                            });
+                    }
+
+                    ui.add_space(12.0);
+
+                    // Search + Sort row
+                    ui.horizontal(|ui| {
+                        let sort_w = 112.0_f32;
+                        let search_w = (ui.available_width() - sort_w - 8.0).max(120.0);
+
+                        Frame::NONE
+                            .fill(p.surface_container_lowest)
+                            .corner_radius(CornerRadius::same(14))
+                            .stroke(Stroke::new(1.0_f32, p.outline_variant))
+                            .inner_margin(Margin::symmetric(10, 5))
+                            .show(ui, |ui| {
+                                ui.set_width((search_w - 20.0).max(80.0));
+                                ui.horizontal(|ui| {
+                                    let (ic_rect, _) =
+                                        ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                                    paint_icon(
+                                        ui.painter(),
+                                        Icon::Search,
+                                        ic_rect.center(),
+                                        p.muted,
+                                        p.surface_container_lowest,
+                                    );
+                                    let clear_space = if self.search_query.is_empty() {
+                                        0.0
+                                    } else {
+                                        24.0
+                                    };
+                                    let search_resp = ui.add(
+                                        egui::TextEdit::singleline(&mut self.search_query)
+                                            .hint_text(
+                                                RichText::new("Search tasks... (Ctrl+K)")
+                                                    .color(p.muted),
+                                            )
+                                            .font(FontId::new(13.0, FontFamily::Proportional))
+                                            .desired_width(
+                                                (ui.available_width() - clear_space).max(60.0),
+                                            )
+                                            .frame(false),
+                                    );
+                                    if self.search_focus_requested {
+                                        self.search_focus_requested = false;
+                                        search_resp.request_focus();
+                                    }
+                                    if !self.search_query.is_empty()
+                                        && icon_button(
+                                            ui,
+                                            Icon::Close,
+                                            20.0,
+                                            p.muted,
+                                            p.surface_container,
+                                            p.surface_container_lowest,
+                                            "Clear search",
+                                        )
                                         .clicked()
                                     {
-                                        self.set_view_mode(ctx, false);
+                                        self.search_query.clear();
                                     }
                                 });
                             });
-                    });
-                });
 
-                // Thin completion progress bar
-                ui.add_space(10.0);
-                let progress = if total == 0 {
-                    0.0_f32
-                } else {
-                    completed as f32 / total as f32
-                };
-                let (bar_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 5.0), Sense::hover());
-                ui.painter()
-                    .rect_filled(bar_rect, CornerRadius::same(3), p.surface_container);
-                if progress > 0.0 {
-                    let fill_w = (bar_rect.width() * progress).max(6.0);
-                    ui.painter().rect_filled(
-                        Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height())),
-                        CornerRadius::same(3),
-                        if active == 0 { p.success } else { p.primary },
-                    );
-                }
-
-                ui.add_space(12.0);
-
-                // Settings panel
-                if self.show_settings {
-                    self.render_settings_card(ui, ctx, &p);
-                    ui.add_space(10.0);
-                }
-
-                // Composer (full in List view, compact single-bar in Board view!)
-                self.render_composer_card(ui, now, self.settings.kanban_view, &p);
-
-                if let Some(ref err) = self.input_error {
-                    ui.add_space(8.0);
-                    Frame::NONE
-                        .fill(p.error_container)
-                        .corner_radius(CornerRadius::same(12))
-                        .inner_margin(Margin::symmetric(12, 7))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(semibold_text(err, 12.0, p.on_error_container));
-                        });
-                }
-
-                ui.add_space(12.0);
-
-                // Search + Sort row
-                ui.horizontal(|ui| {
-                    let sort_w = 112.0_f32;
-                    let search_w = (ui.available_width() - sort_w - 8.0).max(120.0);
-
-                    Frame::NONE
-                        .fill(p.surface_container_lowest)
-                        .corner_radius(CornerRadius::same(14))
-                        .stroke(Stroke::new(1.0_f32, p.outline_variant))
-                        .inner_margin(Margin::symmetric(10, 5))
-                        .show(ui, |ui| {
-                            ui.set_width((search_w - 20.0).max(80.0));
-                            ui.horizontal(|ui| {
-                                let (ic_rect, _) =
-                                    ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                                paint_icon(
-                                    ui.painter(),
-                                    Icon::Search,
-                                    ic_rect.center(),
-                                    p.muted,
-                                    p.surface_container_lowest,
-                                );
-                                let clear_space = if self.search_query.is_empty() {
-                                    0.0
-                                } else {
-                                    24.0
-                                };
-                                let search_resp = ui.add(
-                                    egui::TextEdit::singleline(&mut self.search_query)
-                                        .hint_text(
-                                            RichText::new("Search tasks... (Ctrl+K)")
-                                                .color(p.muted),
-                                        )
-                                        .font(FontId::new(13.0, FontFamily::Proportional))
-                                        .desired_width((ui.available_width() - clear_space).max(60.0))
-                                        .frame(false),
-                                );
-                                if self.search_focus_requested {
-                                    self.search_focus_requested = false;
-                                    search_resp.request_focus();
-                                }
-                                if !self.search_query.is_empty()
-                                    && icon_button(
-                                        ui,
-                                        Icon::Close,
-                                        20.0,
-                                        p.muted,
-                                        p.surface_container,
-                                        p.surface_container_lowest,
-                                        "Clear search",
-                                    )
-                                    .clicked()
-                                {
-                                    self.search_query.clear();
+                        egui::ComboBox::from_id_salt("list_sort_order")
+                            .width(sort_w)
+                            .selected_text(semibold_text(
+                                self.sort_order.label(),
+                                12.0,
+                                p.on_surface,
+                            ))
+                            .show_ui(ui, |ui| {
+                                for opt in [
+                                    SortOrder::Manual,
+                                    SortOrder::DueSoon,
+                                    SortOrder::PriorityHigh,
+                                    SortOrder::Newest,
+                                ] {
+                                    ui.selectable_value(&mut self.sort_order, opt, opt.label());
                                 }
                             });
-                        });
+                    });
 
-                    egui::ComboBox::from_id_salt("sort_order")
-                        .width(sort_w)
-                        .selected_text(semibold_text(self.sort_order.label(), 12.0, p.on_surface))
-                        .show_ui(ui, |ui| {
-                            for opt in [
-                                SortOrder::Manual,
-                                SortOrder::DueSoon,
-                                SortOrder::PriorityHigh,
-                                SortOrder::Newest,
-                            ] {
-                                ui.selectable_value(&mut self.sort_order, opt, opt.label());
-                            }
-                        });
-                });
-
-                // List-view segmented filters
-                if !self.settings.kanban_view {
                     ui.add_space(9.0);
                     ui.horizontal(|ui| {
                         Frame::NONE
@@ -943,68 +1101,13 @@ impl eframe::App for TodoApp {
                             });
                         }
                     });
-                }
 
-                // Category filter chips
-                if has_categorized {
-                    ui.add_space(7.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 5.0;
-                        let all_selected = self.category_filter.is_none();
-                        if tiny_chip(
-                            ui,
-                            "All tags",
-                            if all_selected {
-                                p.primary_container
-                            } else {
-                                p.surface_container_lowest
-                            },
-                            if all_selected {
-                                p.on_primary_container
-                            } else {
-                                p.on_surface_variant
-                            },
-                            if all_selected {
-                                Stroke::NONE
-                            } else {
-                                Stroke::new(1.0_f32, p.outline_variant)
-                            },
-                        )
-                        .clicked()
-                        {
-                            self.category_filter = None;
-                        }
-                        for cat in [
-                            Category::Work,
-                            Category::Personal,
-                            Category::Study,
-                            Category::Errands,
-                        ] {
-                            let selected = self.category_filter == Some(cat);
-                            let (c_bg, c_fg) = p.category_colors(cat);
-                            let (bg, fg, border) = if selected {
-                                (c_bg, c_fg, Stroke::new(1.2_f32, c_fg))
-                            } else {
-                                (
-                                    p.surface_container_lowest,
-                                    p.on_surface_variant,
-                                    Stroke::new(1.0_f32, p.outline_variant),
-                                )
-                            };
-                            if tiny_chip(ui, cat.label(), bg, fg, border).clicked() {
-                                self.category_filter = if selected { None } else { Some(cat) };
-                            }
-                        }
-                    });
-                }
+                    if has_categorized {
+                        ui.add_space(7.0);
+                        self.render_category_chips(ui, &p);
+                    }
 
-                ui.add_space(10.0);
-
-                // Main Content: Kanban Board or Task List
-                let query_lower = self.search_query.trim().to_lowercase();
-                if self.settings.kanban_view {
-                    self.render_kanban_board(ui, ctx, now, &query_lower, &p);
-                } else {
+                    ui.add_space(10.0);
                     self.render_task_list(ui, now, total, &query_lower, &p);
                 }
             });
@@ -1016,6 +1119,57 @@ impl eframe::App for TodoApp {
 // ============================================================================
 
 impl TodoApp {
+    fn render_category_chips(&mut self, ui: &mut egui::Ui, p: &M3Palette) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            let all_selected = self.category_filter.is_none();
+            if tiny_chip(
+                ui,
+                "All tags",
+                if all_selected {
+                    p.primary_container
+                } else {
+                    p.surface_container_lowest
+                },
+                if all_selected {
+                    p.on_primary_container
+                } else {
+                    p.on_surface_variant
+                },
+                if all_selected {
+                    Stroke::NONE
+                } else {
+                    Stroke::new(1.0_f32, p.outline_variant)
+                },
+            )
+            .clicked()
+            {
+                self.category_filter = None;
+            }
+            for cat in [
+                Category::Work,
+                Category::Personal,
+                Category::Study,
+                Category::Errands,
+            ] {
+                let selected = self.category_filter == Some(cat);
+                let (c_bg, c_fg) = p.category_colors(cat);
+                let (bg, fg, border) = if selected {
+                    (c_bg, c_fg, Stroke::new(1.2_f32, c_fg))
+                } else {
+                    (
+                        p.surface_container_lowest,
+                        p.on_surface_variant,
+                        Stroke::new(1.0_f32, p.outline_variant),
+                    )
+                };
+                if tiny_chip(ui, cat.label(), bg, fg, border).clicked() {
+                    self.category_filter = if selected { None } else { Some(cat) };
+                }
+            }
+        });
+    }
+
     fn render_settings_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: &M3Palette) {
         Frame::NONE
             .fill(p.surface_container_lowest)
@@ -1123,7 +1277,7 @@ impl TodoApp {
                         }
                     }
                     ui.label(
-                        RichText::new("v0.3.2  ·  Atomic JSON saves")
+                        RichText::new("v0.4.0  ·  Atomic JSON saves")
                             .size(11.5)
                             .color(p.muted),
                     );
@@ -1546,6 +1700,15 @@ impl TodoApp {
                         ui.set_width((col_w - 20.0).max(150.0));
                         ui.set_min_height((total_h - 24.0).max(200.0));
 
+                        // Colored top accent bar on each Kanban column
+                        let (stripe_rect, _) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 3.5),
+                            Sense::hover(),
+                        );
+                        ui.painter()
+                            .rect_filled(stripe_rect, CornerRadius::same(2), dot_color);
+                        ui.add_space(6.0);
+
                         // Column Header
                         ui.horizontal(|ui| {
                             let (dot_rect, _) =
@@ -1727,7 +1890,7 @@ impl TodoApp {
                                                 p.card_shadow(false)
                                             },
                                         )
-                                        .inner_margin(Margin::symmetric(10, 9))
+                                        .inner_margin(Margin::symmetric(13, 11))
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());
 
@@ -3246,9 +3409,9 @@ fn main() -> eframe::Result<()> {
     let settings = load_settings(&get_data_dir().join("settings.json"));
     let (rgba, width, height) = build_app_icon_rgba(settings.accent);
     let initial_size = if settings.kanban_view {
-        [980.0, 740.0]
+        [1080.0, 720.0]
     } else {
-        [540.0, 720.0]
+        [560.0, 740.0]
     };
 
     let options = eframe::NativeOptions {
