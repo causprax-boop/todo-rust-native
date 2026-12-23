@@ -1,6 +1,6 @@
 [package]
 name = "todo-rust-native"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 description = "Material Design 3 pure-Rust Windows Tasks app with Kanban board, system tray, reminders, recurrence, priorities, and search."
 
@@ -16,4 +16,4 @@ tray-icon = "0.29"
 raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading"] }

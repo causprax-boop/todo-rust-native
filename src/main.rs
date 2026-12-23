@@ -34,6 +34,8 @@ use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 const IN_PROGRESS_WIP_LIMIT: usize = 4;
+const APP_USER_MODEL_ID: &str = "Tasks.RustTodo";
+const APP_ICON_ICO: &[u8] = include_bytes!("../installer/tasks.ico");
 
 // ============================================================================
 // Shared Background State (Reminders + System Tray)
@@ -1262,6 +1264,10 @@ impl TodoApp {
 
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
+                    if assist_chip(ui, "Test notification", p).clicked() {
+                        send_notification("Tasks", "Notifications are now branded as Tasks!");
+                        self.show_toast("Test notification sent", None);
+                    }
                     if assist_chip(ui, "Export JSON backup", p).clicked() {
                         match export_backup(&self.tasks) {
                             Ok(path) => {
@@ -1277,7 +1283,7 @@ impl TodoApp {
                         }
                     }
                     ui.label(
-                        RichText::new("v0.4.0  ·  Atomic JSON saves")
+                        RichText::new("v0.4.1  ·  Atomic JSON saves")
                             .size(11.5)
                             .color(p.muted),
                     );
@@ -3394,8 +3400,29 @@ fn next_id() -> u128 {
     (nanos & !0xFFFF) | (seq & 0xFFFF)
 }
 
+fn ensure_notification_identity() {
+    let data_dir = get_data_dir();
+    let _ = std::fs::create_dir_all(&data_dir);
+    let icon_path = data_dir.join("tasks.ico");
+    let needs_write = std::fs::metadata(&icon_path)
+        .map(|m| m.len() != APP_ICON_ICO.len() as u64)
+        .unwrap_or(true);
+    if needs_write {
+        let _ = std::fs::write(&icon_path, APP_ICON_ICO);
+    }
+    let icon_str = icon_path.to_string_lossy().to_string();
+    win_util::register_app_user_model_id(APP_USER_MODEL_ID, "Tasks", &icon_str);
+}
+
 fn send_notification(title: &str, body: &str) {
-    let _ = Notification::new().summary(title).body(body).show();
+    let res = Notification::new()
+        .app_id(APP_USER_MODEL_ID)
+        .summary(title)
+        .body(body)
+        .show();
+    if res.is_err() {
+        let _ = Notification::new().summary(title).body(body).show();
+    }
 }
 
 fn main() -> eframe::Result<()> {
@@ -3405,6 +3432,8 @@ fn main() -> eframe::Result<()> {
     let Some(single_instance) = win_util::acquire_single_instance(!start_minimized_arg) else {
         return Ok(());
     };
+
+    ensure_notification_identity();
 
     let settings = load_settings(&get_data_dir().join("settings.json"));
     let (rgba, width, height) = build_app_icon_rgba(settings.accent);

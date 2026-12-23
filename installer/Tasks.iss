@@ -1,6 +1,6 @@
 ; Inno Setup script for Tasks (todo-rust-native)
 #define MyAppName "Tasks"
-#define MyAppVersion "0.4.0"
+#define MyAppVersion "0.4.1"
 #define MyAppPublisher "causprax-boop"
 #define MyAppURL "https://github.com/causprax-boop/todo-rust-native"
 #define MyAppExeName "todo-rust-native.exe"
@@ -45,11 +45,15 @@ Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion isreadme
 Source: "..\CHANGELOG.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\tasks.ico"
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\tasks.ico"; AppUserModelID: "Tasks.RustTodo"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\tasks.ico"; Tasks: desktopicon
 
 [Registry]
 Root: HKA; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "RustTodo"; ValueData: """{app}\{#MyAppExeName}"" --minimized"; Flags: uninsdeletevalue; Tasks: startup
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\Tasks.RustTodo"; ValueType: string; ValueName: "DisplayName"; ValueData: "Tasks"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\Tasks.RustTodo"; ValueType: string; ValueName: "IconUri"; ValueData: "{app}\tasks.ico"
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\Tasks.RustTodo"; ValueType: string; ValueName: "IconBackgroundColor"; ValueData: "FF1A73E8"
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\Tasks.RustTodo"; ValueType: dword; ValueName: "ShowInSettings"; ValueData: "1"
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent

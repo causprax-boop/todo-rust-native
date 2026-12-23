@@ -2,6 +2,12 @@
 
 All notable changes to **Tasks (`todo-rust-native`)** are documented in this file.
 
+## [0.4.1] - 2026-12-23
+
+### Fixed
+- **Branded Windows notifications (no longer shows "Windows PowerShell"):** Registered a per-user `AppUserModelId` (`Tasks.RustTodo`) under `HKCU\Software\Classes\AppUserModelId\Tasks.RustTodo` with `DisplayName = "Tasks"` and the embedded Material Blue checkmark icon (`tasks.ico`), both on app startup and inside the Inno Setup installer.
+- Added a **Test notification** button in **Settings**.
+
 ## [0.4.0] - 2026-12-23
 
 ### Changed

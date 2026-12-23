@@ -4,6 +4,10 @@
 #[cfg(windows)]
 mod imp {
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
+        REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
+    };
     use windows_sys::Win32::System::Threading::{
         CreateEventW, CreateMutexW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
     };
@@ -139,6 +143,61 @@ mod imp {
             );
         }
     }
+
+    /// Registers a per-user AppUserModelID under HKCU\Software\Classes\AppUserModelId\<aumid>
+    /// so Windows toast notifications display "Tasks" and our app icon instead of PowerShell.
+    pub fn register_app_user_model_id(aumid: &str, display_name: &str, icon_path: &str) {
+        let subkey_w = to_wide(&format!("Software\\Classes\\AppUserModelId\\{aumid}\0"));
+        let mut hkey: HKEY = std::ptr::null_mut();
+        unsafe {
+            let status = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey_w.as_ptr(),
+                0,
+                std::ptr::null_mut(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                std::ptr::null(),
+                &mut hkey,
+                std::ptr::null_mut(),
+            );
+            if status != 0 || hkey.is_null() {
+                return;
+            }
+
+            let set_sz = |name: &str, value: &str| {
+                let name_w = to_wide(&format!("{name}\0"));
+                let val_w = to_wide(&format!("{value}\0"));
+                RegSetValueExW(
+                    hkey,
+                    name_w.as_ptr(),
+                    0,
+                    REG_SZ,
+                    val_w.as_ptr() as *const u8,
+                    (val_w.len() * 2) as u32,
+                );
+            };
+
+            set_sz("DisplayName", display_name);
+            if !icon_path.is_empty() {
+                set_sz("IconUri", icon_path);
+            }
+            set_sz("IconBackgroundColor", "FF1A73E8");
+
+            let show_name = to_wide("ShowInSettings\0");
+            let show_val: u32 = 1;
+            RegSetValueExW(
+                hkey,
+                show_name.as_ptr(),
+                0,
+                REG_DWORD,
+                &show_val as *const u32 as *const u8,
+                std::mem::size_of::<u32>() as u32,
+            );
+
+            RegCloseKey(hkey);
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -159,9 +218,10 @@ mod imp {
     pub fn hide_to_tray(_hwnd: isize) {}
     pub fn request_close(_hwnd: isize) {}
     pub fn set_window_size(_hwnd: isize, _w: f32, _h: f32, _ppp: f32) {}
+    pub fn register_app_user_model_id(_aumid: &str, _display_name: &str, _icon_path: &str) {}
 }
 
 pub use imp::{
-    acquire_single_instance, hide_to_tray, poll_wake_event, request_close, set_window_size,
-    show_and_focus, SingleInstanceGuard,
+    acquire_single_instance, hide_to_tray, poll_wake_event, register_app_user_model_id,
+    request_close, set_window_size, show_and_focus, SingleInstanceGuard,
 };
