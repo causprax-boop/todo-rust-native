@@ -162,53 +162,11 @@ impl AccentColor {
     }
 }
 
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum TaskStatus {
-    #[default]
-    Todo,
-    InProgress,
-    Done,
-}
-
-impl TaskStatus {
-    pub const ALL: [TaskStatus; 3] = [
-        TaskStatus::Todo,
-        TaskStatus::InProgress,
-        TaskStatus::Done,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            TaskStatus::Todo => "To Do",
-            TaskStatus::InProgress => "In Progress",
-            TaskStatus::Done => "Done",
-        }
-    }
-
-    pub fn prev(self) -> Option<TaskStatus> {
-        match self {
-            TaskStatus::Todo => None,
-            TaskStatus::InProgress => Some(TaskStatus::Todo),
-            TaskStatus::Done => Some(TaskStatus::InProgress),
-        }
-    }
-
-    pub fn next(self) -> Option<TaskStatus> {
-        match self {
-            TaskStatus::Todo => Some(TaskStatus::InProgress),
-            TaskStatus::InProgress => Some(TaskStatus::Done),
-            TaskStatus::Done => None,
-        }
-    }
-}
-
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Task {
     pub id: u128,
     pub text: String,
     pub completed: bool,
-    #[serde(default)]
-    pub status: Option<TaskStatus>,
     #[serde(default)]
     pub due_at: Option<String>,
     #[serde(default)]
@@ -223,26 +181,6 @@ pub struct Task {
     pub notes: String,
 }
 
-impl Task {
-    pub fn effective_status(&self) -> TaskStatus {
-        match self.status {
-            Some(s) => s,
-            None => {
-                if self.completed {
-                    TaskStatus::Done
-                } else {
-                    TaskStatus::Todo
-                }
-            }
-        }
-    }
-
-    pub fn set_status(&mut self, status: TaskStatus) {
-        self.status = Some(status);
-        self.completed = status == TaskStatus::Done;
-    }
-}
-
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct UiSettings {
@@ -251,7 +189,6 @@ pub struct UiSettings {
     pub close_to_tray: bool,
     pub start_minimized: bool,
     pub notifications_enabled: bool,
-    pub kanban_view: bool,
 }
 
 impl Default for UiSettings {
@@ -262,7 +199,6 @@ impl Default for UiSettings {
             close_to_tray: true,
             start_minimized: false,
             notifications_enabled: true,
-            kanban_view: false,
         }
     }
 }
@@ -423,40 +359,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_task_deserializes_with_status_sync() {
-        let json = r#"{"id":1,"text":"Legacy","completed":true}"#;
+    fn legacy_task_and_kanban_fields_deserialize_cleanly() {
+        let json = r#"{"id":1,"text":"Legacy","completed":true,"status":"Done"}"#;
         let t: Task = serde_json::from_str(json).unwrap();
-        assert_eq!(t.effective_status(), TaskStatus::Done);
+        assert!(t.completed);
         assert_eq!(t.priority, Priority::Medium);
         assert_eq!(t.category, Category::None);
         assert_eq!(t.recurrence, Recurrence::None);
 
-        let json_open = r#"{"id":2,"text":"Open","completed":false}"#;
-        let t2: Task = serde_json::from_str(json_open).unwrap();
-        assert_eq!(t2.effective_status(), TaskStatus::Todo);
-    }
-
-    #[test]
-    fn set_status_keeps_completed_in_sync() {
-        let mut t = Task {
-            id: 1,
-            text: "Test".into(),
-            completed: false,
-            status: None,
-            due_at: None,
-            notified: false,
-            priority: Priority::Low,
-            category: Category::Work,
-            recurrence: Recurrence::None,
-            notes: String::new(),
-        };
-        t.set_status(TaskStatus::InProgress);
-        assert_eq!(t.effective_status(), TaskStatus::InProgress);
-        assert!(!t.completed);
-        t.set_status(TaskStatus::Done);
-        assert!(t.completed);
-        t.set_status(TaskStatus::Todo);
-        assert!(!t.completed);
+        let settings_json = r#"{"dark_mode":true,"kanban_view":true}"#;
+        let s: UiSettings = serde_json::from_str(settings_json).unwrap();
+        assert!(s.dark_mode);
+        assert!(s.close_to_tray);
     }
 
     #[test]

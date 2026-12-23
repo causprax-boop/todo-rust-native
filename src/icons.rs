@@ -12,8 +12,6 @@ pub enum Icon {
     Search,
     Close,
     Calendar,
-    ArrowLeft,
-    ArrowRight,
 }
 
 pub fn icon_button(
@@ -118,23 +116,6 @@ pub fn paint_icon(painter: &egui::Painter, icon: Icon, c: Pos2, fg: Color32, bg:
             painter.line_segment([Pos2::new(c.x - 6.0, c.y - 1.5), Pos2::new(c.x + 6.0, c.y - 1.5)], s);
             painter.line_segment([Pos2::new(c.x - 3.0, c.y - 7.0), Pos2::new(c.x - 3.0, c.y - 3.6)], s);
             painter.line_segment([Pos2::new(c.x + 3.0, c.y - 7.0), Pos2::new(c.x + 3.0, c.y - 3.6)], s);
-        }
-        Icon::ArrowLeft => {
-            painter.line_segment([Pos2::new(c.x + 2.5, c.y - 4.0), Pos2::new(c.x - 2.0, c.y)], s);
-            painter.line_segment([Pos2::new(c.x - 2.0, c.y), Pos2::new(c.x + 2.5, c.y + 4.0)], s);
-        }
-        Icon::ArrowRight => {
-            painter.line_segment([Pos2::new(c.x - 2.5, c.y - 4.0), Pos2::new(c.x + 2.0, c.y)], s);
-            painter.line_segment([Pos2::new(c.x + 2.0, c.y), Pos2::new(c.x - 2.5, c.y + 4.0)], s);
-        }
-    }
-}
-
-pub fn paint_grip_dots(painter: &egui::Painter, rect: Rect, color: Color32) {
-    let c = rect.center();
-    for dy in [-4.0_f32, 0.0, 4.0] {
-        for dx in [-2.2_f32, 2.2] {
-            painter.circle_filled(Pos2::new(c.x + dx, c.y + dy), 1.2_f32, color);
         }
     }
 }

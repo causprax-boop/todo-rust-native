@@ -14,13 +14,13 @@ use eframe::egui::{
 };
 use icons::{
     build_app_icon_rgba, icon_button, paint_brand_badge, paint_check_large, paint_clock_icon,
-    paint_grip_dots, paint_icon, Icon,
+    paint_icon, Icon,
 };
 use model::{
     days_in_month, export_backup, format_friendly_due, get_data_dir, is_task_overdue,
     load_settings, load_tasks, parse_optional_due, preset_today_18, preset_tomorrow_9,
     save_settings_to_disk, save_tasks_to_disk, AccentColor, Category, Filter, Priority,
-    Recurrence, SortOrder, Task, TaskStatus, UiSettings, APP_NAME, DUE_FORMAT,
+    Recurrence, SortOrder, Task, UiSettings, APP_NAME, DUE_FORMAT,
 };
 use notify_rust::Notification;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -33,7 +33,6 @@ use theme::{bold_text, install_modern_fonts, semibold_text, M3Palette};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-const IN_PROGRESS_WIP_LIMIT: usize = 4;
 const APP_USER_MODEL_ID: &str = "Tasks.RustTodo";
 const APP_ICON_ICO: &[u8] = include_bytes!("../installer/tasks.ico");
 
@@ -94,7 +93,6 @@ impl DatePickerState {
 // ============================================================================
 
 struct TodoApp {
-    // Local cache avoids locking/cloning Vec<Task> on every frame
     tasks: Vec<Task>,
     settings: UiSettings,
     palette: M3Palette,
@@ -105,7 +103,7 @@ struct TodoApp {
     auto_launch_path: Option<String>,
     autostart_enabled: bool,
 
-    // Keep tray icon & single-instance lock alive for the lifetime of the app
+    // Keep tray icon & single-instance guard alive for the lifetime of the app
     _tray_icon: Option<TrayIcon>,
     _single_instance: Option<win_util::SingleInstanceGuard>,
     stop_bg: Arc<AtomicBool>,
@@ -118,7 +116,6 @@ struct TodoApp {
     new_recurrence: Recurrence,
     new_notes: String,
     show_composer_notes: bool,
-    composer_expanded_board: bool,
     picker: DatePickerState,
     input_error: Option<String>,
 
@@ -133,7 +130,6 @@ struct TodoApp {
     editing_id: Option<u128>,
     editing_text: String,
     editing_due: String,
-    editing_status: TaskStatus,
     editing_priority: Priority,
     editing_category: Category,
     editing_recurrence: Recurrence,
@@ -144,12 +140,6 @@ struct TodoApp {
     show_settings: bool,
     toast: Option<Toast>,
     pending_hide_on_start: bool,
-
-    // Kanban state
-    dragging_task_id: Option<u128>,
-    kanban_quick_add_col: Option<TaskStatus>,
-    kanban_quick_add_text: String,
-    kanban_quick_add_needs_focus: bool,
 }
 
 impl TodoApp {
@@ -178,10 +168,7 @@ impl TodoApp {
         palette.apply(&cc.egui_ctx);
 
         if settings.notifications_enabled {
-            let active_count = tasks
-                .iter()
-                .filter(|t| t.effective_status() != TaskStatus::Done)
-                .count();
+            let active_count = tasks.iter().filter(|t| !t.completed).count();
             if active_count > 0 {
                 send_notification(
                     "Pending Tasks",
@@ -204,7 +191,7 @@ impl TodoApp {
         let (rgba, w, h) = build_app_icon_rgba(settings.accent);
         let tray_icon = tray_icon::Icon::from_rgba(rgba, w, h).ok().and_then(|icon| {
             TrayIconBuilder::new()
-                .with_tooltip("Tasks — Rust To-Do")
+                .with_tooltip("Tasks — Click to open")
                 .with_menu(Box::new(tray_menu))
                 .with_icon(icon)
                 .build()
@@ -261,7 +248,6 @@ impl TodoApp {
             new_recurrence: Recurrence::None,
             new_notes: String::new(),
             show_composer_notes: false,
-            composer_expanded_board: false,
             picker: DatePickerState::from_now(),
             input_error: None,
             filter: Filter::All,
@@ -272,7 +258,6 @@ impl TodoApp {
             editing_id: None,
             editing_text: String::new(),
             editing_due: String::new(),
-            editing_status: TaskStatus::Todo,
             editing_priority: Priority::Medium,
             editing_category: Category::None,
             editing_recurrence: Recurrence::None,
@@ -281,14 +266,9 @@ impl TodoApp {
             show_settings: false,
             toast: None,
             pending_hide_on_start,
-            dragging_task_id: None,
-            kanban_quick_add_col: None,
-            kanban_quick_add_text: String::new(),
-            kanban_quick_add_needs_focus: false,
         }
     }
 
-    /// Pulls changes only if the background reminder worker bumped `version`.
     fn sync_from_background(&mut self) {
         if let Ok(state) = self.shared.lock() {
             if state.version != self.seen_version {
@@ -298,7 +278,6 @@ impl TodoApp {
         }
     }
 
-    /// Atomically persists `self.tasks` and syncs the background worker snapshot.
     fn persist_tasks(&mut self) {
         if let Ok(mut state) = self.shared.lock() {
             save_tasks_to_disk(&state.save_path, &self.tasks);
@@ -321,28 +300,6 @@ impl TodoApp {
             self.palette = M3Palette::from_config(self.settings.dark_mode, self.settings.accent);
             self.palette.apply(ctx);
         }
-    }
-
-    fn set_view_mode(&mut self, ctx: &egui::Context, kanban: bool) {
-        if self.settings.kanban_view == kanban {
-            return;
-        }
-        self.dragging_task_id = None;
-        self.kanban_quick_add_col = None;
-        self.composer_expanded_board = false;
-        self.update_settings(ctx, |s| s.kanban_view = kanban);
-
-        let hwnd = self
-            .shared
-            .lock()
-            .map(|s| s.hwnd.load(Ordering::Relaxed))
-            .unwrap_or(0);
-        let (target_w, target_h) = if kanban {
-            (1080.0, 720.0)
-        } else {
-            (560.0, 740.0)
-        };
-        win_util::set_window_size(hwnd, target_w, target_h, ctx.pixels_per_point());
     }
 
     fn sync_autostart(&mut self, enabled: bool, start_minimized: bool) -> bool {
@@ -375,7 +332,6 @@ impl TodoApp {
         self.editing_id = Some(task.id);
         self.editing_text = task.text.clone();
         self.editing_due = task.due_at.clone().unwrap_or_default();
-        self.editing_status = task.effective_status();
         self.editing_priority = task.priority;
         self.editing_category = task.category;
         self.editing_recurrence = task.recurrence;
@@ -406,7 +362,6 @@ impl TodoApp {
             id: next_id(),
             text: text.clone(),
             completed: false,
-            status: Some(TaskStatus::Todo),
             due_at: due_at.clone(),
             notified: false,
             priority: self.new_priority,
@@ -434,59 +389,27 @@ impl TodoApp {
         }
     }
 
-    fn move_task(
-        &mut self,
-        id: u128,
-        target_status: TaskStatus,
-        before_id: Option<u128>,
-        now: NaiveDateTime,
-        silent_same_col: bool,
-    ) {
-        let Some(src_idx) = self.tasks.iter().position(|t| t.id == id) else {
-            return;
-        };
-        let mut task = self.tasks.remove(src_idx);
-        let old_status = task.effective_status();
-        let status_changed = old_status != target_status;
-
-        if status_changed {
-            task.set_status(target_status);
-        }
-
-        // Compute target insertion slot in `self.tasks`
-        let insert_idx = if let Some(bid) = before_id.filter(|&b| b != id) {
-            self.tasks
-                .iter()
-                .position(|t| t.id == bid)
-                .unwrap_or(self.tasks.len())
-        } else if !status_changed && silent_same_col {
-            // Dropped onto the same column without targeting a card -> restore original position
-            src_idx.min(self.tasks.len())
-        } else {
-            0
-        };
-
-        let mut toast_msg = None;
+    fn toggle_task(&mut self, id: u128, checked: bool, now: NaiveDateTime) {
         let mut spawned = None;
-        if status_changed {
-            if old_status != TaskStatus::Done && target_status == TaskStatus::Done {
-                if let Some((next_task, msg)) = spawn_recurrence_if_needed(&task, now) {
-                    spawned = Some(next_task);
+        let mut toast_msg = None;
+
+        if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
+            let was_completed = task.completed;
+            task.completed = checked;
+            if !was_completed && checked {
+                if let Some((next_t, msg)) = spawn_recurrence_if_needed(task, now) {
+                    spawned = Some(next_t);
                     toast_msg = Some(msg);
                 }
             }
-            if toast_msg.is_none() {
-                toast_msg = Some(format!("Moved to {}", target_status.label()));
-            }
         }
 
-        self.tasks.insert(insert_idx.min(self.tasks.len()), task);
         if let Some(next_t) = spawned {
             self.tasks.insert(0, next_t);
         }
         self.persist_tasks();
-        if let Some(m) = toast_msg {
-            self.show_toast(m, None);
+        if let Some(msg) = toast_msg {
+            self.show_toast(msg, None);
         }
     }
 
@@ -495,9 +418,6 @@ impl TodoApp {
             let removed = self.tasks.remove(pos);
             if self.editing_id == Some(id) {
                 self.cancel_edit();
-            }
-            if self.dragging_task_id == Some(id) {
-                self.dragging_task_id = None;
             }
             self.persist_tasks();
             self.show_toast("Task deleted", Some((pos, removed)));
@@ -562,17 +482,8 @@ impl eframe::App for TodoApp {
             }
         }
 
-        // Keyboard shortcuts: Ctrl+B toggles List/Board, Ctrl+K / Ctrl+F focuses Search
-        let (toggle_board, focus_search) = ctx.input(|i| {
-            (
-                i.modifiers.ctrl && i.key_pressed(Key::B),
-                i.modifiers.ctrl && (i.key_pressed(Key::K) || i.key_pressed(Key::F)),
-            )
-        });
-        if toggle_board {
-            self.set_view_mode(ctx, !self.settings.kanban_view);
-        }
-        if focus_search {
+        // Keyboard shortcut: Ctrl+K / Ctrl+F focuses Search
+        if ctx.input(|i| i.modifiers.ctrl && (i.key_pressed(Key::K) || i.key_pressed(Key::F))) {
             self.search_focus_requested = true;
         }
 
@@ -588,7 +499,6 @@ impl eframe::App for TodoApp {
         let p = self.palette;
         let now = Local::now().naive_local();
 
-        // Single O(n) pass for header/footer counts
         let mut total = 0usize;
         let mut completed = 0usize;
         let mut overdue_count = 0usize;
@@ -659,11 +569,11 @@ impl eframe::App for TodoApp {
 
                 ui.horizontal(|ui| {
                     let status = if overdue_count > 0 {
-                        format!("{overdue_count} overdue  ·  Ctrl+B Board  ·  Ctrl+K Search")
+                        format!("{overdue_count} overdue  ·  Ctrl+K Search")
                     } else if self.settings.close_to_tray && self._tray_icon.is_some() {
-                        "Tray active  ·  Ctrl+B Board  ·  Ctrl+K Search".to_string()
+                        "Tray active  ·  Enter to add  ·  Ctrl+K Search".to_string()
                     } else {
-                        "Saved safely  ·  Ctrl+B Board  ·  Ctrl+K Search".to_string()
+                        "Saved safely  ·  Enter to add  ·  Ctrl+K Search".to_string()
                     };
                     let color = if overdue_count > 0 { p.error } else { p.muted };
                     ui.label(RichText::new(status).size(11.3).color(color));
@@ -677,59 +587,50 @@ impl eframe::App for TodoApp {
                 });
             });
 
-        // Top Navigation Bar — clearly separates To-Do List and Kanban Board workspaces
-        egui::TopBottomPanel::top("workspace_nav")
-            .frame(
-                Frame::NONE
-                    .fill(p.surface_container_lowest)
-                    .inner_margin(Margin::symmetric(20, 10))
-                    .stroke(Stroke::new(1.0_f32, p.divider)),
-            )
-            .show_separator_line(false)
+        egui::CentralPanel::default()
+            .frame(Frame::NONE.fill(p.surface).inner_margin(Margin {
+                left: 22,
+                right: 22,
+                top: 18,
+                bottom: 4,
+            }))
             .show(ctx, |ui| {
+                // Header
                 ui.horizontal(|ui| {
                     let (logo_rect, _) =
-                        ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                        ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
                     paint_brand_badge(ui.painter(), logo_rect, p.primary, p.on_primary);
-                    ui.add_space(2.0);
-                    ui.label(bold_text("Tasks", 18.0, p.on_surface));
-                    ui.add_space(12.0);
 
-                    // Distinct workspace tabs: To-Do List | Kanban Board
-                    Frame::NONE
-                        .fill(p.surface_container_low)
-                        .corner_radius(CornerRadius::same(16))
-                        .inner_margin(Margin::same(3))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 2.0;
-                                if view_tab(ui, "To-Do List", !self.settings.kanban_view, &p)
-                                    .on_hover_text("Dedicated To-Do List workspace (Ctrl+B)")
-                                    .clicked()
-                                {
-                                    self.set_view_mode(ctx, false);
-                                }
-                                if view_tab(ui, "Kanban Board", self.settings.kanban_view, &p)
-                                    .on_hover_text("Dedicated Kanban Board workspace (Ctrl+B)")
-                                    .clicked()
-                                {
-                                    self.set_view_mode(ctx, true);
-                                }
-                            });
-                        });
+                    ui.add_space(4.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.label(bold_text("Tasks", 23.0, p.on_surface));
+                        let subtitle = if total == 0 {
+                            "Organize your day".to_string()
+                        } else if active == 0 {
+                            "All caught up — nice work!".to_string()
+                        } else {
+                            format!("{active} active  ·  {completed} of {total} done")
+                        };
+                        ui.label(
+                            RichText::new(subtitle)
+                                .size(12.2)
+                                .color(p.on_surface_variant),
+                        );
+                    });
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if icon_button(
                             ui,
                             Icon::Settings,
-                            32.0,
+                            34.0,
                             if self.show_settings {
                                 p.primary
                             } else {
                                 p.on_surface_variant
                             },
                             p.surface_container,
-                            p.surface_container_lowest,
+                            p.surface,
                             "Settings",
                         )
                         .clicked()
@@ -744,10 +645,10 @@ impl eframe::App for TodoApp {
                             } else {
                                 Icon::Moon
                             },
-                            32.0,
+                            34.0,
                             p.on_surface_variant,
                             p.surface_container,
-                            p.surface_container_lowest,
+                            p.surface,
                             if self.settings.dark_mode {
                                 "Switch to Light mode"
                             } else {
@@ -761,357 +662,234 @@ impl eframe::App for TodoApp {
                         }
                     });
                 });
-            });
 
-        egui::CentralPanel::default()
-            .frame(Frame::NONE.fill(p.surface).inner_margin(Margin {
-                left: 20,
-                right: 20,
-                top: 14,
-                bottom: 4,
-            }))
-            .show(ctx, |ui| {
-                // Settings card (shared across both workspaces)
+                // Thin completion progress bar
+                ui.add_space(10.0);
+                let progress = if total == 0 {
+                    0.0_f32
+                } else {
+                    completed as f32 / total as f32
+                };
+                let (bar_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 5.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(bar_rect, CornerRadius::same(3), p.surface_container);
+                if progress > 0.0 {
+                    let fill_w = (bar_rect.width() * progress).max(6.0);
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height())),
+                        CornerRadius::same(3),
+                        if active == 0 { p.success } else { p.primary },
+                    );
+                }
+
+                ui.add_space(12.0);
+
                 if self.show_settings {
                     self.render_settings_card(ui, ctx, &p);
-                    ui.add_space(12.0);
+                    ui.add_space(10.0);
                 }
 
-                let query_lower = self.search_query.trim().to_lowercase();
+                self.render_composer_card(ui, now, &p);
 
-                if self.settings.kanban_view {
-                    // ========================================================
-                    // WORKSPACE 2: Dedicated Full-Height Kanban Board
-                    // ========================================================
-                    ui.horizontal(|ui| {
-                        ui.label(bold_text("Board", 20.0, p.on_surface));
-                        ui.add_space(4.0);
-                        pill_badge(
-                            ui,
-                            &format!("{active} active · {completed} done"),
-                            p.surface_container_low,
-                            p.on_surface_variant,
-                        );
-
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let new_card_lbl = if self.composer_expanded_board {
-                                "Close"
-                            } else {
-                                "+  New Card"
-                            };
-                            if primary_pill_button(ui, new_card_lbl, 96.0, 32.0, &p).clicked() {
-                                self.composer_expanded_board = !self.composer_expanded_board;
-                            }
-
-                            ui.add_space(6.0);
-                            egui::ComboBox::from_id_salt("board_sort_order")
-                                .width(104.0)
-                                .selected_text(semibold_text(
-                                    self.sort_order.label(),
-                                    12.0,
-                                    p.on_surface,
-                                ))
-                                .show_ui(ui, |ui| {
-                                    for opt in [
-                                        SortOrder::Manual,
-                                        SortOrder::DueSoon,
-                                        SortOrder::PriorityHigh,
-                                        SortOrder::Newest,
-                                    ] {
-                                        ui.selectable_value(&mut self.sort_order, opt, opt.label());
-                                    }
-                                });
-
-                            ui.add_space(6.0);
-                            Frame::NONE
-                                .fill(p.surface_container_lowest)
-                                .corner_radius(CornerRadius::same(13))
-                                .stroke(Stroke::new(1.0_f32, p.outline_variant))
-                                .inner_margin(Margin::symmetric(10, 5))
-                                .show(ui, |ui| {
-                                    ui.set_width(180.0);
-                                    ui.horizontal(|ui| {
-                                        let (ic_rect, _) = ui.allocate_exact_size(
-                                            Vec2::splat(15.0),
-                                            Sense::hover(),
-                                        );
-                                        paint_icon(
-                                            ui.painter(),
-                                            Icon::Search,
-                                            ic_rect.center(),
-                                            p.muted,
-                                            p.surface_container_lowest,
-                                        );
-                                        let clear_space = if self.search_query.is_empty() {
-                                            0.0
-                                        } else {
-                                            22.0
-                                        };
-                                        let sr = ui.add(
-                                            egui::TextEdit::singleline(&mut self.search_query)
-                                                .hint_text(
-                                                    RichText::new("Search board...")
-                                                        .color(p.muted),
-                                                )
-                                                .font(FontId::new(12.5, FontFamily::Proportional))
-                                                .desired_width(
-                                                    (ui.available_width() - clear_space).max(60.0),
-                                                )
-                                                .frame(false),
-                                        );
-                                        if self.search_focus_requested {
-                                            self.search_focus_requested = false;
-                                            sr.request_focus();
-                                        }
-                                        if !self.search_query.is_empty()
-                                            && icon_button(
-                                                ui,
-                                                Icon::Close,
-                                                18.0,
-                                                p.muted,
-                                                p.surface_container,
-                                                p.surface_container_lowest,
-                                                "Clear search",
-                                            )
-                                            .clicked()
-                                        {
-                                            self.search_query.clear();
-                                        }
-                                    });
-                                });
-                        });
-                    });
-
-                    // Optional expanded card creator when "+ New Card" clicked
-                    if self.composer_expanded_board {
-                        ui.add_space(10.0);
-                        self.render_composer_card(ui, now, false, &p);
-                        if let Some(ref err) = self.input_error {
-                            ui.add_space(6.0);
-                            Frame::NONE
-                                .fill(p.error_container)
-                                .corner_radius(CornerRadius::same(12))
-                                .inner_margin(Margin::symmetric(12, 7))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.label(semibold_text(err, 12.0, p.on_error_container));
-                                });
-                        }
-                    }
-
-                    // Tag chips row if any tags exist
-                    if has_categorized {
-                        ui.add_space(8.0);
-                        self.render_category_chips(ui, &p);
-                    }
-
-                    ui.add_space(12.0);
-                    self.render_kanban_board(ui, ctx, now, &query_lower, &p);
-                } else {
-                    // ========================================================
-                    // WORKSPACE 1: Dedicated Clean To-Do List
-                    // ========================================================
-                    ui.horizontal(|ui| {
-                        ui.label(bold_text("To-Do List", 20.0, p.on_surface));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let subtitle = if total == 0 {
-                                "Organize your day".to_string()
-                            } else if active == 0 {
-                                "All caught up!".to_string()
-                            } else {
-                                format!("{active} active  ·  {completed} of {total} done")
-                            };
-                            ui.label(
-                                RichText::new(subtitle)
-                                    .size(12.5)
-                                    .color(p.on_surface_variant),
-                            );
-                        });
-                    });
-
-                    // Thin progress bar
+                if let Some(ref err) = self.input_error {
                     ui.add_space(8.0);
-                    let progress = if total == 0 {
-                        0.0_f32
-                    } else {
-                        completed as f32 / total as f32
-                    };
-                    let (bar_rect, _) = ui.allocate_exact_size(
-                        Vec2::new(ui.available_width(), 5.0),
-                        Sense::hover(),
-                    );
-                    ui.painter()
-                        .rect_filled(bar_rect, CornerRadius::same(3), p.surface_container);
-                    if progress > 0.0 {
-                        let fill_w = (bar_rect.width() * progress).max(6.0);
-                        ui.painter().rect_filled(
-                            Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height())),
-                            CornerRadius::same(3),
-                            if active == 0 { p.success } else { p.primary },
-                        );
-                    }
+                    Frame::NONE
+                        .fill(p.error_container)
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::symmetric(12, 7))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(semibold_text(err, 12.0, p.on_error_container));
+                        });
+                }
 
-                    ui.add_space(12.0);
+                ui.add_space(12.0);
 
-                    // Full To-Do Composer
-                    self.render_composer_card(ui, now, false, &p);
+                // Search + Sort row
+                ui.horizontal(|ui| {
+                    let sort_w = 112.0_f32;
+                    let search_w = (ui.available_width() - sort_w - 8.0).max(120.0);
 
-                    if let Some(ref err) = self.input_error {
-                        ui.add_space(8.0);
-                        Frame::NONE
-                            .fill(p.error_container)
-                            .corner_radius(CornerRadius::same(12))
-                            .inner_margin(Margin::symmetric(12, 7))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.label(semibold_text(err, 12.0, p.on_error_container));
-                            });
-                    }
-
-                    ui.add_space(12.0);
-
-                    // Search + Sort row
-                    ui.horizontal(|ui| {
-                        let sort_w = 112.0_f32;
-                        let search_w = (ui.available_width() - sort_w - 8.0).max(120.0);
-
-                        Frame::NONE
-                            .fill(p.surface_container_lowest)
-                            .corner_radius(CornerRadius::same(14))
-                            .stroke(Stroke::new(1.0_f32, p.outline_variant))
-                            .inner_margin(Margin::symmetric(10, 5))
-                            .show(ui, |ui| {
-                                ui.set_width((search_w - 20.0).max(80.0));
-                                ui.horizontal(|ui| {
-                                    let (ic_rect, _) =
-                                        ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                                    paint_icon(
-                                        ui.painter(),
-                                        Icon::Search,
-                                        ic_rect.center(),
-                                        p.muted,
-                                        p.surface_container_lowest,
-                                    );
-                                    let clear_space = if self.search_query.is_empty() {
-                                        0.0
-                                    } else {
-                                        24.0
-                                    };
-                                    let search_resp = ui.add(
-                                        egui::TextEdit::singleline(&mut self.search_query)
-                                            .hint_text(
-                                                RichText::new("Search tasks... (Ctrl+K)")
-                                                    .color(p.muted),
-                                            )
-                                            .font(FontId::new(13.0, FontFamily::Proportional))
-                                            .desired_width(
-                                                (ui.available_width() - clear_space).max(60.0),
-                                            )
-                                            .frame(false),
-                                    );
-                                    if self.search_focus_requested {
-                                        self.search_focus_requested = false;
-                                        search_resp.request_focus();
-                                    }
-                                    if !self.search_query.is_empty()
-                                        && icon_button(
-                                            ui,
-                                            Icon::Close,
-                                            20.0,
-                                            p.muted,
-                                            p.surface_container,
-                                            p.surface_container_lowest,
-                                            "Clear search",
+                    Frame::NONE
+                        .fill(p.surface_container_lowest)
+                        .corner_radius(CornerRadius::same(14))
+                        .stroke(Stroke::new(1.0_f32, p.outline_variant))
+                        .inner_margin(Margin::symmetric(10, 5))
+                        .show(ui, |ui| {
+                            ui.set_width((search_w - 20.0).max(80.0));
+                            ui.horizontal(|ui| {
+                                let (ic_rect, _) =
+                                    ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                                paint_icon(
+                                    ui.painter(),
+                                    Icon::Search,
+                                    ic_rect.center(),
+                                    p.muted,
+                                    p.surface_container_lowest,
+                                );
+                                let clear_space = if self.search_query.is_empty() {
+                                    0.0
+                                } else {
+                                    24.0
+                                };
+                                let search_resp = ui.add(
+                                    egui::TextEdit::singleline(&mut self.search_query)
+                                        .hint_text(
+                                            RichText::new("Search tasks... (Ctrl+K)")
+                                                .color(p.muted),
                                         )
-                                        .clicked()
-                                    {
-                                        self.search_query.clear();
-                                    }
-                                });
-                            });
-
-                        egui::ComboBox::from_id_salt("list_sort_order")
-                            .width(sort_w)
-                            .selected_text(semibold_text(
-                                self.sort_order.label(),
-                                12.0,
-                                p.on_surface,
-                            ))
-                            .show_ui(ui, |ui| {
-                                for opt in [
-                                    SortOrder::Manual,
-                                    SortOrder::DueSoon,
-                                    SortOrder::PriorityHigh,
-                                    SortOrder::Newest,
-                                ] {
-                                    ui.selectable_value(&mut self.sort_order, opt, opt.label());
+                                        .font(FontId::new(13.0, FontFamily::Proportional))
+                                        .desired_width((ui.available_width() - clear_space).max(60.0))
+                                        .frame(false),
+                                );
+                                if self.search_focus_requested {
+                                    self.search_focus_requested = false;
+                                    search_resp.request_focus();
                                 }
-                            });
-                    });
-
-                    ui.add_space(9.0);
-                    ui.horizontal(|ui| {
-                        Frame::NONE
-                            .fill(p.surface_container_low)
-                            .corner_radius(CornerRadius::same(16))
-                            .inner_margin(Margin::same(3))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 2.0;
-                                    segmented_tab(
+                                if !self.search_query.is_empty()
+                                    && icon_button(
                                         ui,
-                                        &mut self.filter,
-                                        Filter::All,
-                                        &format!("All {total}"),
-                                        &p,
-                                    );
-                                    segmented_tab(
-                                        ui,
-                                        &mut self.filter,
-                                        Filter::Active,
-                                        &format!("Active {active}"),
-                                        &p,
-                                    );
-                                    segmented_tab(
-                                        ui,
-                                        &mut self.filter,
-                                        Filter::Completed,
-                                        &format!("Done {completed}"),
-                                        &p,
-                                    );
-                                });
-                            });
-
-                        if completed > 0 {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let clear_done = egui::Button::new(semibold_text(
-                                    "Clear done",
-                                    12.0,
-                                    p.error,
-                                ))
-                                .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::NONE)
-                                .corner_radius(CornerRadius::same(12))
-                                .min_size(Vec2::new(0.0, 26.0));
-                                if ui
-                                    .add(clear_done)
-                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                        Icon::Close,
+                                        20.0,
+                                        p.muted,
+                                        p.surface_container,
+                                        p.surface_container_lowest,
+                                        "Clear search",
+                                    )
                                     .clicked()
                                 {
-                                    self.clear_completed();
+                                    self.search_query.clear();
                                 }
                             });
+                        });
+
+                    egui::ComboBox::from_id_salt("sort_order")
+                        .width(sort_w)
+                        .selected_text(semibold_text(self.sort_order.label(), 12.0, p.on_surface))
+                        .show_ui(ui, |ui| {
+                            for opt in [
+                                SortOrder::Manual,
+                                SortOrder::DueSoon,
+                                SortOrder::PriorityHigh,
+                                SortOrder::Newest,
+                            ] {
+                                ui.selectable_value(&mut self.sort_order, opt, opt.label());
+                            }
+                        });
+                });
+
+                ui.add_space(9.0);
+                ui.horizontal(|ui| {
+                    Frame::NONE
+                        .fill(p.surface_container_low)
+                        .corner_radius(CornerRadius::same(16))
+                        .inner_margin(Margin::same(3))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                segmented_tab(
+                                    ui,
+                                    &mut self.filter,
+                                    Filter::All,
+                                    &format!("All {total}"),
+                                    &p,
+                                );
+                                segmented_tab(
+                                    ui,
+                                    &mut self.filter,
+                                    Filter::Active,
+                                    &format!("Active {active}"),
+                                    &p,
+                                );
+                                segmented_tab(
+                                    ui,
+                                    &mut self.filter,
+                                    Filter::Completed,
+                                    &format!("Done {completed}"),
+                                    &p,
+                                );
+                            });
+                        });
+
+                    if completed > 0 {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let clear_done = egui::Button::new(semibold_text(
+                                "Clear done",
+                                12.0,
+                                p.error,
+                            ))
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(12))
+                            .min_size(Vec2::new(0.0, 26.0));
+                            if ui
+                                .add(clear_done)
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                self.clear_completed();
+                            }
+                        });
+                    }
+                });
+
+                if has_categorized {
+                    ui.add_space(7.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        let all_selected = self.category_filter.is_none();
+                        if tiny_chip(
+                            ui,
+                            "All tags",
+                            if all_selected {
+                                p.primary_container
+                            } else {
+                                p.surface_container_lowest
+                            },
+                            if all_selected {
+                                p.on_primary_container
+                            } else {
+                                p.on_surface_variant
+                            },
+                            if all_selected {
+                                Stroke::NONE
+                            } else {
+                                Stroke::new(1.0_f32, p.outline_variant)
+                            },
+                        )
+                        .clicked()
+                        {
+                            self.category_filter = None;
+                        }
+                        for cat in [
+                            Category::Work,
+                            Category::Personal,
+                            Category::Study,
+                            Category::Errands,
+                        ] {
+                            let selected = self.category_filter == Some(cat);
+                            let (c_bg, c_fg) = p.category_colors(cat);
+                            let (bg, fg, border) = if selected {
+                                (c_bg, c_fg, Stroke::new(1.2_f32, c_fg))
+                            } else {
+                                (
+                                    p.surface_container_lowest,
+                                    p.on_surface_variant,
+                                    Stroke::new(1.0_f32, p.outline_variant),
+                                )
+                            };
+                            if tiny_chip(ui, cat.label(), bg, fg, border).clicked() {
+                                self.category_filter = if selected { None } else { Some(cat) };
+                            }
                         }
                     });
-
-                    if has_categorized {
-                        ui.add_space(7.0);
-                        self.render_category_chips(ui, &p);
-                    }
-
-                    ui.add_space(10.0);
-                    self.render_task_list(ui, now, total, &query_lower, &p);
                 }
+
+                ui.add_space(10.0);
+
+                let query_lower = self.search_query.trim().to_lowercase();
+                self.render_task_list(ui, now, total, &query_lower, &p);
             });
     }
 }
@@ -1121,57 +899,6 @@ impl eframe::App for TodoApp {
 // ============================================================================
 
 impl TodoApp {
-    fn render_category_chips(&mut self, ui: &mut egui::Ui, p: &M3Palette) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            let all_selected = self.category_filter.is_none();
-            if tiny_chip(
-                ui,
-                "All tags",
-                if all_selected {
-                    p.primary_container
-                } else {
-                    p.surface_container_lowest
-                },
-                if all_selected {
-                    p.on_primary_container
-                } else {
-                    p.on_surface_variant
-                },
-                if all_selected {
-                    Stroke::NONE
-                } else {
-                    Stroke::new(1.0_f32, p.outline_variant)
-                },
-            )
-            .clicked()
-            {
-                self.category_filter = None;
-            }
-            for cat in [
-                Category::Work,
-                Category::Personal,
-                Category::Study,
-                Category::Errands,
-            ] {
-                let selected = self.category_filter == Some(cat);
-                let (c_bg, c_fg) = p.category_colors(cat);
-                let (bg, fg, border) = if selected {
-                    (c_bg, c_fg, Stroke::new(1.2_f32, c_fg))
-                } else {
-                    (
-                        p.surface_container_lowest,
-                        p.on_surface_variant,
-                        Stroke::new(1.0_f32, p.outline_variant),
-                    )
-                };
-                if tiny_chip(ui, cat.label(), bg, fg, border).clicked() {
-                    self.category_filter = if selected { None } else { Some(cat) };
-                }
-            }
-        });
-    }
-
     fn render_settings_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: &M3Palette) {
         Frame::NONE
             .fill(p.surface_container_lowest)
@@ -1265,7 +992,7 @@ impl TodoApp {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if assist_chip(ui, "Test notification", p).clicked() {
-                        send_notification("Tasks", "Notifications are now branded as Tasks!");
+                        send_notification("Tasks", "Notifications are branded as Tasks!");
                         self.show_toast("Test notification sent", None);
                     }
                     if assist_chip(ui, "Export JSON backup", p).clicked() {
@@ -1283,7 +1010,7 @@ impl TodoApp {
                         }
                     }
                     ui.label(
-                        RichText::new("v0.4.1  ·  Atomic JSON saves")
+                        RichText::new("v0.5.0  ·  Atomic JSON saves")
                             .size(11.5)
                             .color(p.muted),
                     );
@@ -1291,26 +1018,17 @@ impl TodoApp {
             });
     }
 
-    fn render_composer_card(
-        &mut self,
-        ui: &mut egui::Ui,
-        now: NaiveDateTime,
-        compact: bool,
-        p: &M3Palette,
-    ) {
-        let show_details = !compact || self.composer_expanded_board;
-
+    fn render_composer_card(&mut self, ui: &mut egui::Ui, now: NaiveDateTime, p: &M3Palette) {
         Frame::NONE
             .fill(p.surface_container_lowest)
             .corner_radius(CornerRadius::same(18))
             .stroke(Stroke::new(1.0_f32, p.outline_variant))
             .shadow(p.card_shadow(false))
-            .inner_margin(Margin::symmetric(14, if show_details { 12 } else { 9 }))
+            .inner_margin(Margin::symmetric(14, 12))
             .show(ui, |ui| {
                 let inner_w = ui.available_width();
                 let btn_w = 78.0_f32;
-                let opt_w = if compact { 70.0_f32 } else { 0.0_f32 };
-                let input_w = (inner_w - btn_w - opt_w - if compact { 18.0 } else { 10.0 }).max(120.0);
+                let input_w = (inner_w - btn_w - 10.0).max(120.0);
 
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
@@ -1338,33 +1056,6 @@ impl TodoApp {
                             }
                         });
 
-                    if compact {
-                        let lbl = if self.composer_expanded_board {
-                            "Less"
-                        } else {
-                            "Options"
-                        };
-                        if tiny_chip(
-                            ui,
-                            lbl,
-                            if self.composer_expanded_board {
-                                p.primary_container
-                            } else {
-                                p.surface_container_low
-                            },
-                            if self.composer_expanded_board {
-                                p.on_primary_container
-                            } else {
-                                p.on_surface_variant
-                            },
-                            Stroke::NONE,
-                        )
-                        .clicked()
-                        {
-                            self.composer_expanded_board = !self.composer_expanded_board;
-                        }
-                    }
-
                     if primary_pill_button(ui, "+  Add", btn_w, 34.0, p).clicked() || enter_pressed
                     {
                         self.add_task();
@@ -1373,10 +1064,6 @@ impl TodoApp {
                         }
                     }
                 });
-
-                if !show_details {
-                    return;
-                }
 
                 if self.show_composer_notes {
                     ui.add_space(6.0);
@@ -1566,7 +1253,7 @@ impl TodoApp {
 }
 
 // ============================================================================
-// Kanban Board (Drag-and-Drop Reorder + Grip Handle + WIP + Snooze)
+// Task List View
 // ============================================================================
 
 impl TodoApp {
@@ -1617,726 +1304,6 @@ impl TodoApp {
             || task.category.label().to_lowercase().contains(query)
     }
 
-    fn render_kanban_board(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &egui::Context,
-        now: NaiveDateTime,
-        query: &str,
-        p: &M3Palette,
-    ) {
-        let gap = 12.0_f32;
-        let total_w = ui.available_width();
-        let total_h = ui.available_height().max(260.0);
-        let col_w = ((total_w - gap * 2.0) / 3.0).max(170.0);
-
-        let pointer_pos = ctx.pointer_interact_pos();
-        let pointer_released = ctx.input(|i| i.pointer.any_released());
-        let is_dragging = self.dragging_task_id.is_some();
-
-        if is_dragging {
-            ctx.set_cursor_icon(CursorIcon::Grabbing);
-        }
-
-        // Pre-partition matching indices per column in a single O(n) pass
-        let mut columns: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-        for (i, t) in self.tasks.iter().enumerate() {
-            if Self::matches_search_and_cat(t, self.category_filter, query) {
-                let c = match t.effective_status() {
-                    TaskStatus::Todo => 0,
-                    TaskStatus::InProgress => 1,
-                    TaskStatus::Done => 2,
-                };
-                columns[c].push(i);
-            }
-        }
-        for col in &mut columns {
-            self.sorted_indices(col);
-        }
-
-        let mut col_rects = [Rect::NOTHING; 3];
-        let mut drop_target: Option<(TaskStatus, Option<u128>)> = None;
-
-        // Deferred mutations so we never fight borrow checker
-        let mut move_req: Option<(u128, TaskStatus, Option<u128>, bool)> = None;
-        let mut snooze_req: Option<(u128, i64)> = None;
-        let mut edit_req: Option<u128> = None;
-        let mut delete_req: Option<u128> = None;
-        let mut clear_done_req = false;
-        let mut quick_add_req: Option<(TaskStatus, String)> = None;
-        let mut commit_edit_req = false;
-        let mut cancel_edit_req = false;
-        let mut edit_check_toggle: Option<(u128, bool)> = None;
-
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-
-            for (col_idx, status) in TaskStatus::ALL.iter().copied().enumerate() {
-                let col_indices = &columns[col_idx];
-                let count = col_indices.len();
-
-                let dot_color = match status {
-                    TaskStatus::Todo => p.primary,
-                    TaskStatus::InProgress => p.warning,
-                    TaskStatus::Done => p.success,
-                };
-
-                let prev_col_id = ui.make_persistent_id(("kanban_col_rect", col_idx));
-                let prev_rect: Option<Rect> = ui.data(|d| d.get_temp(prev_col_id));
-                let hovered_col = is_dragging
-                    && pointer_pos.is_some_and(|pos| prev_rect.is_some_and(|r| r.contains(pos)));
-
-                let col_fill = if hovered_col {
-                    p.surface_container
-                } else {
-                    p.surface_container_low
-                };
-                let col_border = if hovered_col {
-                    Stroke::new(2.0_f32, p.primary)
-                } else {
-                    Stroke::new(1.0_f32, p.outline_variant)
-                };
-
-                let col_resp = Frame::NONE
-                    .fill(col_fill)
-                    .corner_radius(CornerRadius::same(18))
-                    .stroke(col_border)
-                    .inner_margin(Margin::symmetric(10, 10))
-                    .show(ui, |ui| {
-                        ui.set_width((col_w - 20.0).max(150.0));
-                        ui.set_min_height((total_h - 24.0).max(200.0));
-
-                        // Colored top accent bar on each Kanban column
-                        let (stripe_rect, _) = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width(), 3.5),
-                            Sense::hover(),
-                        );
-                        ui.painter()
-                            .rect_filled(stripe_rect, CornerRadius::same(2), dot_color);
-                        ui.add_space(6.0);
-
-                        // Column Header
-                        ui.horizontal(|ui| {
-                            let (dot_rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                            ui.painter().circle_filled(dot_rect.center(), 4.5, dot_color);
-                            ui.label(semibold_text(status.label(), 13.5, p.on_surface));
-                            pill_badge(
-                                ui,
-                                &count.to_string(),
-                                p.surface_container_lowest,
-                                p.on_surface_variant,
-                            );
-
-                            // WIP limit warning badge on In Progress
-                            if status == TaskStatus::InProgress && count >= IN_PROGRESS_WIP_LIMIT {
-                                pill_badge(
-                                    ui,
-                                    "WIP",
-                                    p.warning_container,
-                                    p.on_warning_container,
-                                );
-                            }
-
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if status == TaskStatus::Done {
-                                    if count > 0
-                                        && tiny_chip(
-                                            ui,
-                                            "Clear",
-                                            Color32::TRANSPARENT,
-                                            p.error,
-                                            Stroke::NONE,
-                                        )
-                                        .on_hover_text("Clear all completed tasks")
-                                        .clicked()
-                                    {
-                                        clear_done_req = true;
-                                    }
-                                } else if tiny_chip(
-                                    ui,
-                                    "+",
-                                    p.surface_container_lowest,
-                                    p.primary,
-                                    Stroke::new(1.0_f32, p.outline_variant),
-                                )
-                                .on_hover_text("Quick-add to this column")
-                                .clicked()
-                                {
-                                    if self.kanban_quick_add_col == Some(status) {
-                                        self.kanban_quick_add_col = None;
-                                    } else {
-                                        self.kanban_quick_add_col = Some(status);
-                                        self.kanban_quick_add_text.clear();
-                                        self.kanban_quick_add_needs_focus = true;
-                                    }
-                                }
-                            });
-                        });
-
-                        // Quick-add input inside column (focuses once on open)
-                        if self.kanban_quick_add_col == Some(status) {
-                            ui.add_space(6.0);
-                            Frame::NONE
-                                .fill(p.surface_container_lowest)
-                                .corner_radius(CornerRadius::same(12))
-                                .stroke(Stroke::new(1.4_f32, p.primary))
-                                .inner_margin(Margin::symmetric(8, 6))
-                                .show(ui, |ui| {
-                                    let resp = ui.add(
-                                        egui::TextEdit::singleline(&mut self.kanban_quick_add_text)
-                                            .hint_text(
-                                                RichText::new("Task title... (Enter)")
-                                                    .color(p.muted),
-                                            )
-                                            .font(FontId::new(12.5, FontFamily::Proportional))
-                                            .desired_width(ui.available_width())
-                                            .frame(false),
-                                    );
-                                    if self.kanban_quick_add_needs_focus {
-                                        self.kanban_quick_add_needs_focus = false;
-                                        resp.request_focus();
-                                    }
-                                    if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
-                                    {
-                                        let trimmed = self.kanban_quick_add_text.trim().to_string();
-                                        if !trimmed.is_empty() {
-                                            quick_add_req = Some((status, trimmed));
-                                        } else {
-                                            self.kanban_quick_add_col = None;
-                                        }
-                                    }
-                                    if ui.input(|i| i.key_pressed(Key::Escape)) {
-                                        self.kanban_quick_add_col = None;
-                                        self.kanban_quick_add_text.clear();
-                                    }
-                                });
-                        }
-
-                        ui.add_space(8.0);
-
-                        // Scrollable cards in column
-                        egui::ScrollArea::vertical()
-                            .id_salt(("kanban_scroll", col_idx))
-                            .max_height((total_h - 80.0).max(160.0))
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                let clip = ui.clip_rect();
-                                let mut chosen_before: Option<u128> = None;
-                                let mut indicator_y: Option<f32> = None;
-
-                                if col_indices.is_empty() {
-                                    Frame::NONE
-                                        .fill(if hovered_col {
-                                            p.primary_container
-                                        } else {
-                                            Color32::TRANSPARENT
-                                        })
-                                        .corner_radius(CornerRadius::same(12))
-                                        .stroke(Stroke::new(
-                                            if hovered_col { 1.5_f32 } else { 1.0_f32 },
-                                            if hovered_col {
-                                                p.primary
-                                            } else {
-                                                p.outline_variant
-                                            },
-                                        ))
-                                        .inner_margin(Margin::symmetric(12, 24))
-                                        .show(ui, |ui| {
-                                            ui.set_width(ui.available_width());
-                                            ui.vertical_centered(|ui| {
-                                                ui.label(
-                                                    RichText::new(if hovered_col {
-                                                        "Drop here"
-                                                    } else {
-                                                        "No tasks"
-                                                    })
-                                                    .size(12.0)
-                                                    .color(if hovered_col {
-                                                        p.primary
-                                                    } else {
-                                                        p.muted
-                                                    }),
-                                                );
-                                            });
-                                        });
-                                }
-
-                                for &idx in col_indices {
-                                    let task = &self.tasks[idx];
-                                    let id = task.id;
-                                    let is_overdue = is_task_overdue(task, now);
-                                    let is_editing = self.editing_id == Some(id);
-                                    let is_being_dragged = self.dragging_task_id == Some(id);
-
-                                    let card_border = if is_editing {
-                                        Stroke::new(1.6_f32, p.primary)
-                                    } else if is_overdue {
-                                        Stroke::new(1.2_f32, p.error)
-                                    } else if is_being_dragged {
-                                        Stroke::new(1.4_f32, p.primary)
-                                    } else {
-                                        Stroke::new(1.0_f32, p.outline_variant)
-                                    };
-
-                                    let card_fill = if is_being_dragged {
-                                        p.surface_container
-                                    } else {
-                                        p.surface_container_lowest
-                                    };
-
-                                    let card_resp = Frame::NONE
-                                        .fill(card_fill)
-                                        .corner_radius(CornerRadius::same(14))
-                                        .stroke(card_border)
-                                        .shadow(
-                                            if is_being_dragged || status == TaskStatus::Done {
-                                                Shadow::NONE
-                                            } else {
-                                                p.card_shadow(false)
-                                            },
-                                        )
-                                        .inner_margin(Margin::symmetric(13, 11))
-                                        .show(ui, |ui| {
-                                            ui.set_width(ui.available_width());
-
-                                            if is_editing {
-                                                let mut checked_val = task.completed;
-                                                let (save, cancel, toggled) =
-                                                    render_edit_card_body(
-                                                        ui,
-                                                        id,
-                                                        &mut checked_val,
-                                                        &mut self.editing_text,
-                                                        &mut self.editing_notes,
-                                                        &mut self.editing_due,
-                                                        &mut self.editing_status,
-                                                        &mut self.editing_priority,
-                                                        &mut self.editing_category,
-                                                        &mut self.editing_recurrence,
-                                                        self.editing_error.as_deref(),
-                                                        p,
-                                                    );
-                                                if toggled {
-                                                    edit_check_toggle = Some((id, checked_val));
-                                                }
-                                                if save {
-                                                    commit_edit_req = true;
-                                                }
-                                                if cancel {
-                                                    cancel_edit_req = true;
-                                                }
-                                            } else {
-                                                // Top row: dedicated drag grip + title
-                                                ui.horizontal_top(|ui| {
-                                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                                    let (grip_rect, grip_resp) =
-                                                        ui.allocate_exact_size(
-                                                            Vec2::new(12.0, 18.0),
-                                                            Sense::drag(),
-                                                        );
-                                                    paint_grip_dots(
-                                                        ui.painter(),
-                                                        grip_rect,
-                                                        if grip_resp.hovered() || is_being_dragged {
-                                                            p.primary
-                                                        } else {
-                                                            p.outline
-                                                        },
-                                                    );
-                                                    if grip_resp.drag_started() {
-                                                        self.dragging_task_id = Some(id);
-                                                    }
-                                                    let grip_resp = grip_resp
-                                                        .on_hover_cursor(if is_dragging {
-                                                            CursorIcon::Grabbing
-                                                        } else {
-                                                            CursorIcon::Grab
-                                                        })
-                                                        .on_hover_text("Drag to move");
-                                                    let _ = grip_resp;
-
-                                                    let title_w = ui.available_width();
-                                                    let title_rich = if status == TaskStatus::Done {
-                                                        RichText::new(&task.text)
-                                                            .size(13.2)
-                                                            .strikethrough()
-                                                            .color(p.muted)
-                                                    } else {
-                                                        RichText::new(&task.text)
-                                                            .size(13.2)
-                                                            .color(p.on_surface)
-                                                    };
-                                                    ui.allocate_ui(
-                                                        Vec2::new(title_w, 0.0),
-                                                        |ui| {
-                                                            let title_resp = ui.add(
-                                                                egui::Label::new(title_rich)
-                                                                    .wrap()
-                                                                    .sense(Sense::drag()),
-                                                            );
-                                                            if title_resp.drag_started() {
-                                                                self.dragging_task_id = Some(id);
-                                                            }
-                                                            title_resp.on_hover_cursor(
-                                                                if is_dragging {
-                                                                    CursorIcon::Grabbing
-                                                                } else {
-                                                                    CursorIcon::Grab
-                                                                },
-                                                            );
-                                                        },
-                                                    );
-                                                });
-
-                                                if !task.notes.is_empty() {
-                                                    ui.add_space(2.0);
-                                                    ui.horizontal(|ui| {
-                                                        ui.add_space(18.0);
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                RichText::new(&task.notes)
-                                                                    .size(11.3)
-                                                                    .color(p.on_surface_variant),
-                                                            )
-                                                            .wrap(),
-                                                        );
-                                                    });
-                                                }
-
-                                                // Badges + Snooze row
-                                                let has_badges = task.due_at.is_some()
-                                                    || (status != TaskStatus::Done
-                                                        && task.priority == Priority::High)
-                                                    || task.category != Category::None
-                                                    || task.recurrence != Recurrence::None;
-                                                if has_badges {
-                                                    ui.add_space(5.0);
-                                                    ui.horizontal_wrapped(|ui| {
-                                                        ui.spacing_mut().item_spacing =
-                                                            Vec2::new(4.0, 4.0);
-                                                        if let Some(ref due_str) = task.due_at {
-                                                            let friendly =
-                                                                format_friendly_due(due_str, now);
-                                                            let (bg, fg, lbl) =
-                                                                if status == TaskStatus::Done {
-                                                                    (
-                                                                        p.surface_container,
-                                                                        p.muted,
-                                                                        friendly,
-                                                                    )
-                                                                } else if is_overdue {
-                                                                    (
-                                                                        p.error_container,
-                                                                        p.on_error_container,
-                                                                        format!(
-                                                                            "Overdue · {friendly}"
-                                                                        ),
-                                                                    )
-                                                                } else {
-                                                                    (
-                                                                        p.primary_container,
-                                                                        p.on_primary_container,
-                                                                        friendly,
-                                                                    )
-                                                                };
-                                                            pill_badge(ui, &lbl, bg, fg);
-                                                        }
-                                                        if status != TaskStatus::Done
-                                                            && task.priority == Priority::High
-                                                        {
-                                                            pill_badge(
-                                                                ui,
-                                                                "High",
-                                                                p.error_container,
-                                                                p.on_error_container,
-                                                            );
-                                                        }
-                                                        if task.category != Category::None {
-                                                            let (c_bg, c_fg) =
-                                                                p.category_colors(task.category);
-                                                            pill_badge(
-                                                                ui,
-                                                                task.category.label(),
-                                                                c_bg,
-                                                                c_fg,
-                                                            );
-                                                        }
-                                                        if task.recurrence != Recurrence::None {
-                                                            pill_badge(
-                                                                ui,
-                                                                task.recurrence.short_label(),
-                                                                p.surface_container,
-                                                                p.on_surface_variant,
-                                                            );
-                                                        }
-                                                        if is_overdue {
-                                                            if tiny_chip(
-                                                                ui,
-                                                                "+15m",
-                                                                p.surface_container_low,
-                                                                p.on_surface,
-                                                                Stroke::new(
-                                                                    1.0_f32,
-                                                                    p.outline_variant,
-                                                                ),
-                                                            )
-                                                            .on_hover_text("Snooze 15 minutes")
-                                                            .clicked()
-                                                            {
-                                                                snooze_req = Some((id, 15));
-                                                            }
-                                                            if tiny_chip(
-                                                                ui,
-                                                                "+1h",
-                                                                p.surface_container_low,
-                                                                p.on_surface,
-                                                                Stroke::new(
-                                                                    1.0_f32,
-                                                                    p.outline_variant,
-                                                                ),
-                                                            )
-                                                            .on_hover_text("Snooze 1 hour")
-                                                            .clicked()
-                                                            {
-                                                                snooze_req = Some((id, 60));
-                                                            }
-                                                        }
-                                                    });
-                                                }
-
-                                                // Footer actions: Vector arrow move + Edit / Delete
-                                                ui.add_space(6.0);
-                                                ui.horizontal(|ui| {
-                                                    ui.spacing_mut().item_spacing.x = 3.0;
-                                                    if let Some(prev_s) = status.prev() {
-                                                        if icon_button(
-                                                            ui,
-                                                            Icon::ArrowLeft,
-                                                            24.0,
-                                                            p.on_surface_variant,
-                                                            p.surface_container,
-                                                            card_fill,
-                                                            &format!("Move to {}", prev_s.label()),
-                                                        )
-                                                        .clicked()
-                                                        {
-                                                            move_req =
-                                                                Some((id, prev_s, None, false));
-                                                        }
-                                                    }
-                                                    if let Some(next_s) = status.next() {
-                                                        if icon_button(
-                                                            ui,
-                                                            Icon::ArrowRight,
-                                                            24.0,
-                                                            p.primary,
-                                                            p.primary_container,
-                                                            card_fill,
-                                                            &format!("Move to {}", next_s.label()),
-                                                        )
-                                                        .clicked()
-                                                        {
-                                                            move_req =
-                                                                Some((id, next_s, None, false));
-                                                        }
-                                                    }
-
-                                                    ui.with_layout(
-                                                        Layout::right_to_left(Align::Center),
-                                                        |ui| {
-                                                            ui.spacing_mut().item_spacing.x = 2.0;
-                                                            if icon_button(
-                                                                ui,
-                                                                Icon::Trash,
-                                                                24.0,
-                                                                p.muted,
-                                                                p.error_container,
-                                                                card_fill,
-                                                                "Delete",
-                                                            )
-                                                            .clicked()
-                                                            {
-                                                                delete_req = Some(id);
-                                                            }
-                                                            if icon_button(
-                                                                ui,
-                                                                Icon::Edit,
-                                                                24.0,
-                                                                p.muted,
-                                                                p.surface_container,
-                                                                card_fill,
-                                                                "Edit",
-                                                            )
-                                                            .clicked()
-                                                            {
-                                                                edit_req = Some(id);
-                                                            }
-                                                        },
-                                                    );
-                                                });
-                                            }
-                                        });
-
-                                    // Clipped left accent bar (never bleeds outside ScrollArea)
-                                    if !is_editing
-                                        && status != TaskStatus::Done
-                                        && (is_overdue || task.priority == Priority::High)
-                                    {
-                                        let r = card_resp.response.rect;
-                                        let bar = Rect::from_min_max(
-                                            Pos2::new(r.left() + 1.0, r.top() + 10.0),
-                                            Pos2::new(r.left() + 4.0, r.bottom() - 10.0),
-                                        );
-                                        ui.painter()
-                                            .with_clip_rect(clip)
-                                            .rect_filled(bar, CornerRadius::same(2), p.error);
-                                    }
-
-                                    // Determine exact drop insertion slot while dragging
-                                    if hovered_col && chosen_before.is_none() {
-                                        if let Some(pos) = pointer_pos {
-                                            if pos.y < card_resp.response.rect.center().y {
-                                                chosen_before = Some(id);
-                                                indicator_y =
-                                                    Some(card_resp.response.rect.top() - 3.5);
-                                            }
-                                        }
-                                    }
-
-                                    ui.add_space(7.0);
-                                }
-
-                                if hovered_col {
-                                    drop_target = Some((status, chosen_before));
-                                    if let Some(y) = indicator_y {
-                                        let line = Rect::from_min_max(
-                                            Pos2::new(ui.min_rect().left() + 4.0, y - 1.5),
-                                            Pos2::new(ui.max_rect().right() - 4.0, y + 1.5),
-                                        );
-                                        ui.painter()
-                                            .with_clip_rect(clip)
-                                            .rect_filled(line, CornerRadius::same(2), p.primary);
-                                    }
-                                }
-                            });
-                    });
-
-                col_rects[col_idx] = col_resp.response.rect;
-                ui.data_mut(|d| d.insert_temp(prev_col_id, col_resp.response.rect));
-            }
-        });
-
-        // Floating drag preview card
-        if let Some(drag_id) = self.dragging_task_id {
-            if let (Some(pos), Some(drag_task)) = (
-                pointer_pos,
-                self.tasks.iter().find(|t| t.id == drag_id),
-            ) {
-                egui::Area::new("kanban_drag_preview".into())
-                    .interactable(false)
-                    .fixed_pos(pos + Vec2::new(12.0, 10.0))
-                    .order(egui::Order::Tooltip)
-                    .show(ctx, |ui| {
-                        Frame::NONE
-                            .fill(p.surface_container_lowest)
-                            .corner_radius(CornerRadius::same(12))
-                            .stroke(Stroke::new(1.6_f32, p.primary))
-                            .shadow(p.card_shadow(true))
-                            .inner_margin(Margin::symmetric(12, 8))
-                            .show(ui, |ui| {
-                                ui.set_max_width(220.0);
-                                ui.label(semibold_text(&drag_task.text, 12.8, p.on_surface));
-                            });
-                    });
-            }
-
-            if pointer_released {
-                if let Some((status, before_id)) = drop_target {
-                    move_req = Some((drag_id, status, before_id, true));
-                } else if let Some(pos) = pointer_pos {
-                    for (col_idx, status) in TaskStatus::ALL.iter().copied().enumerate() {
-                        if col_rects[col_idx].contains(pos) {
-                            move_req = Some((drag_id, status, None, true));
-                            break;
-                        }
-                    }
-                }
-                self.dragging_task_id = None;
-            }
-        }
-
-        // Apply deferred actions cleanly
-        if clear_done_req {
-            self.clear_completed();
-        }
-        if let Some((status, text)) = quick_add_req {
-            self.tasks.insert(
-                0,
-                Task {
-                    id: next_id(),
-                    text,
-                    completed: status == TaskStatus::Done,
-                    status: Some(status),
-                    due_at: None,
-                    notified: false,
-                    priority: Priority::Medium,
-                    category: self.category_filter.unwrap_or(Category::None),
-                    recurrence: Recurrence::None,
-                    notes: String::new(),
-                },
-            );
-            self.kanban_quick_add_text.clear();
-            self.kanban_quick_add_col = None;
-            self.persist_tasks();
-        }
-        if let Some((id, mins)) = snooze_req {
-            if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
-                t.due_at = Some(
-                    (now + ChronoDuration::minutes(mins))
-                        .format(DUE_FORMAT)
-                        .to_string(),
-                );
-                t.notified = false;
-                self.persist_tasks();
-            }
-        }
-        if let Some((id, checked)) = edit_check_toggle {
-            self.editing_status = if checked {
-                TaskStatus::Done
-            } else {
-                TaskStatus::Todo
-            };
-            if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
-                t.set_status(self.editing_status);
-                self.persist_tasks();
-            }
-        }
-        if commit_edit_req {
-            self.commit_active_edit(now);
-        }
-        if cancel_edit_req {
-            self.cancel_edit();
-        }
-        if let Some(id) = edit_req {
-            if let Some(t) = self.tasks.iter().find(|t| t.id == id).cloned() {
-                self.begin_edit(&t);
-            }
-        }
-        if let Some(id) = delete_req {
-            self.delete_task(id);
-        }
-        if let Some((id, status, before_id, silent)) = move_req {
-            self.move_task(id, status, before_id, now, silent);
-        }
-    }
-}
-
-// ============================================================================
-// List View
-// ============================================================================
-
-impl TodoApp {
     fn render_task_list(
         &mut self,
         ui: &mut egui::Ui,
@@ -2483,7 +1450,6 @@ impl TodoApp {
                                     &mut self.editing_text,
                                     &mut self.editing_notes,
                                     &mut self.editing_due,
-                                    &mut self.editing_status,
                                     &mut self.editing_priority,
                                     &mut self.editing_category,
                                     &mut self.editing_recurrence,
@@ -2542,10 +1508,7 @@ impl TodoApp {
                                                 );
                                             }
 
-                                            let in_prog =
-                                                task.effective_status() == TaskStatus::InProgress;
-                                            let show_badges = in_prog
-                                                || task.due_at.is_some()
+                                            let show_badges = task.due_at.is_some()
                                                 || task.priority == Priority::High
                                                 || task.category != Category::None
                                                 || task.recurrence != Recurrence::None;
@@ -2554,15 +1517,6 @@ impl TodoApp {
                                                 ui.horizontal_wrapped(|ui| {
                                                     ui.spacing_mut().item_spacing =
                                                         Vec2::new(5.0, 4.0);
-
-                                                    if in_prog {
-                                                        pill_badge(
-                                                            ui,
-                                                            "In Progress",
-                                                            p.warning_container,
-                                                            p.on_warning_container,
-                                                        );
-                                                    }
 
                                                     if let Some(ref due_str) = task.due_at {
                                                         let friendly =
@@ -2690,7 +1644,6 @@ impl TodoApp {
 
                     ui.data_mut(|d| d.insert_temp(card_id, frame_resp.response.rect));
 
-                    // Clipped left accent bar for Overdue or High priority active tasks
                     if !is_editing
                         && !task.completed
                         && (is_overdue || task.priority == Priority::High)
@@ -2709,19 +1662,8 @@ impl TodoApp {
                 }
             });
 
-        // Apply deferred actions cleanly
         if let Some((id, checked)) = toggle_req {
-            self.move_task(
-                id,
-                if checked {
-                    TaskStatus::Done
-                } else {
-                    TaskStatus::Todo
-                },
-                None,
-                now,
-                false,
-            );
+            self.toggle_task(id, checked, now);
         }
         if let Some((id, mins)) = snooze_req {
             if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
@@ -2750,7 +1692,7 @@ impl TodoApp {
         }
     }
 
-    fn commit_active_edit(&mut self, now: NaiveDateTime) {
+    fn commit_active_edit(&mut self, _now: NaiveDateTime) {
         let Some(id) = self.editing_id else {
             return;
         };
@@ -2762,9 +1704,6 @@ impl TodoApp {
             }
         };
 
-        let mut spawned = None;
-        let mut toast_msg = None;
-
         if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
             let trimmed = self.editing_text.trim();
             if !trimmed.is_empty() {
@@ -2774,35 +1713,19 @@ impl TodoApp {
                 task.due_at = new_due;
                 task.notified = false;
             }
-            let old_status = task.effective_status();
-            let new_status = self.editing_status;
-            task.set_status(new_status);
             task.priority = self.editing_priority;
             task.category = self.editing_category;
             task.recurrence = self.editing_recurrence;
             task.notes = self.editing_notes.trim().to_string();
-
-            if old_status != TaskStatus::Done && new_status == TaskStatus::Done {
-                if let Some((next_task, msg)) = spawn_recurrence_if_needed(task, now) {
-                    spawned = Some(next_task);
-                    toast_msg = Some(msg);
-                }
-            }
         }
 
-        if let Some(next_t) = spawned {
-            self.tasks.insert(0, next_t);
-        }
         self.persist_tasks();
         self.cancel_edit();
-        if let Some(m) = toast_msg {
-            self.show_toast(m, None);
-        }
     }
 }
 
 // ============================================================================
-// Shared Inline Edit Card (List & Kanban)
+// Inline Edit Card
 // ============================================================================
 
 #[allow(clippy::too_many_arguments)]
@@ -2813,7 +1736,6 @@ fn render_edit_card_body(
     editing_text: &mut String,
     editing_notes: &mut String,
     editing_due: &mut String,
-    editing_status: &mut TaskStatus,
     editing_priority: &mut Priority,
     editing_category: &mut Category,
     editing_recurrence: &mut Recurrence,
@@ -2879,15 +1801,6 @@ fn render_edit_card_body(
                         .desired_width(126.0)
                         .frame(false),
                 );
-            });
-
-        egui::ComboBox::from_id_salt(("edit_status", task_id))
-            .width(88.0)
-            .selected_text(semibold_text(editing_status.label(), 11.0, p.on_surface))
-            .show_ui(ui, |ui| {
-                for st in TaskStatus::ALL {
-                    ui.selectable_value(editing_status, st, st.label());
-                }
             });
 
         egui::ComboBox::from_id_salt(("edit_prio", task_id))
@@ -3133,7 +2046,14 @@ fn primary_pill_button(
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-fn view_tab(ui: &mut egui::Ui, label: &str, selected: bool, p: &M3Palette) -> egui::Response {
+fn segmented_tab(
+    ui: &mut egui::Ui,
+    current: &mut Filter,
+    value: Filter,
+    label: &str,
+    p: &M3Palette,
+) {
+    let selected = *current == value;
     let (bg, fg, border) = if selected {
         (
             p.surface_container_lowest,
@@ -3148,17 +2068,11 @@ fn view_tab(ui: &mut egui::Ui, label: &str, selected: bool, p: &M3Palette) -> eg
         .stroke(border)
         .corner_radius(CornerRadius::same(13))
         .min_size(Vec2::new(50.0, 26.0));
-    ui.add(btn).on_hover_cursor(CursorIcon::PointingHand)
-}
-
-fn segmented_tab(
-    ui: &mut egui::Ui,
-    current: &mut Filter,
-    value: Filter,
-    label: &str,
-    p: &M3Palette,
-) {
-    if view_tab(ui, label, *current == value, p).clicked() {
+    if ui
+        .add(btn)
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .clicked()
+    {
         *current = value;
     }
 }
@@ -3243,7 +2157,7 @@ fn m3_checkbox(ui: &mut egui::Ui, checked: &mut bool, p: &M3Palette) -> egui::Re
 }
 
 // ============================================================================
-// Background Worker (Tray Menu + Due Reminders Even While Hidden)
+// Background Worker (Tray Menu + Wake Event + Due Reminders)
 // ============================================================================
 
 fn spawn_background_worker(
@@ -3265,7 +2179,6 @@ fn spawn_background_worker(
         };
 
         while !stop.load(Ordering::Relaxed) {
-            // Wake-up signal from launching a second instance (shortcut / exe)
             if win_util::poll_wake_event(wake_event_raw) {
                 restore_window(&shared, &ctx);
             }
@@ -3377,7 +2290,6 @@ fn spawn_recurrence_if_needed(task: &Task, now: NaiveDateTime) -> Option<(Task, 
             id: next_id(),
             text: task.text.clone(),
             completed: false,
-            status: Some(TaskStatus::Todo),
             due_at: next_due,
             notified: false,
             priority: task.priority,
@@ -3389,7 +2301,6 @@ fn spawn_recurrence_if_needed(task: &Task, now: NaiveDateTime) -> Option<(Task, 
     ))
 }
 
-/// Guaranteed strictly monotonic unique ID even within the same clock tick.
 fn next_id() -> u128 {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
@@ -3428,7 +2339,6 @@ fn send_notification(title: &str, body: &str) {
 fn main() -> eframe::Result<()> {
     let start_minimized_arg = std::env::args().any(|a| a == "--minimized");
 
-    // Single-instance check: if already running, wake its window and exit cleanly.
     let Some(single_instance) = win_util::acquire_single_instance(!start_minimized_arg) else {
         return Ok(());
     };
@@ -3437,15 +2347,10 @@ fn main() -> eframe::Result<()> {
 
     let settings = load_settings(&get_data_dir().join("settings.json"));
     let (rgba, width, height) = build_app_icon_rgba(settings.accent);
-    let initial_size = if settings.kanban_view {
-        [1080.0, 720.0]
-    } else {
-        [560.0, 740.0]
-    };
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size(initial_size)
+            .with_inner_size([560.0, 740.0])
             .with_min_inner_size([440.0, 520.0])
             .with_title("Tasks")
             .with_icon(Arc::new(IconData {

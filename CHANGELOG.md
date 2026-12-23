@@ -2,6 +2,15 @@
 
 All notable changes to **Tasks (`todo-rust-native`)** are documented in this file.
 
+## [0.5.0] - 2026-12-23
+
+### Removed
+- Completely removed the Kanban Board view, `TaskStatus`, `kanban_view` setting, and board-only controls (`Ctrl+B`, drag-and-drop, column quick-add, `In Progress` pill badge, and unused Win32 resize/icon helpers).
+- Existing `tasks.json` and `settings.json` files remain 100% compatible (old `status` and `kanban_view` fields are safely ignored).
+
+### Improved
+- Streamlined back into a single, super-clean, lightweight **Tasks** desktop app (`560×740`) with branded Windows notifications, system tray, single-instance wake, recurrence, snooze, priorities, tags, search, sorting, undo toast, atomic JSON saves, and backup export.
+
 ## [0.4.1] - 2026-12-23
 
 ### Fixed

@@ -12,9 +12,8 @@ mod imp {
         CreateEventW, CreateMutexW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, IsIconic, IsZoomed, PostMessageW, SetForegroundWindow, SetWindowPos,
-        ShowWindow, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SW_HIDE,
-        SW_RESTORE, SW_SHOW, WM_CLOSE,
+        IsIconic, PostMessageW, SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW,
+        WM_CLOSE,
     };
 
     const MUTEX_NAME: &str = "Local\\RustTodoSingleInstance\0";
@@ -117,33 +116,6 @@ mod imp {
         }
     }
 
-    /// Resize the Win32 window immediately (unless maximized), scaled by DPI and clamped to screen.
-    pub fn set_window_size(hwnd: isize, logical_w: f32, logical_h: f32, pixels_per_point: f32) {
-        if hwnd == 0 {
-            return;
-        }
-        unsafe {
-            let h = hwnd as _;
-            if IsZoomed(h) != 0 {
-                return;
-            }
-            let screen_w = (GetSystemMetrics(SM_CXSCREEN) - 40).max(480);
-            let screen_h = (GetSystemMetrics(SM_CYSCREEN) - 80).max(520);
-            let scale = pixels_per_point.clamp(0.75, 4.0);
-            let w = ((logical_w * scale).round() as i32).clamp(440, screen_w);
-            let h_px = ((logical_h * scale).round() as i32).clamp(480, screen_h);
-            SetWindowPos(
-                h,
-                std::ptr::null_mut(),
-                0,
-                0,
-                w,
-                h_px,
-                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-        }
-    }
-
     /// Registers a per-user AppUserModelID under HKCU\Software\Classes\AppUserModelId\<aumid>
     /// so Windows toast notifications display "Tasks" and our app icon instead of PowerShell.
     pub fn register_app_user_model_id(aumid: &str, display_name: &str, icon_path: &str) {
@@ -217,11 +189,10 @@ mod imp {
     pub fn show_and_focus(_hwnd: isize) {}
     pub fn hide_to_tray(_hwnd: isize) {}
     pub fn request_close(_hwnd: isize) {}
-    pub fn set_window_size(_hwnd: isize, _w: f32, _h: f32, _ppp: f32) {}
     pub fn register_app_user_model_id(_aumid: &str, _display_name: &str, _icon_path: &str) {}
 }
 
 pub use imp::{
     acquire_single_instance, hide_to_tray, poll_wake_event, register_app_user_model_id,
-    request_close, set_window_size, show_and_focus, SingleInstanceGuard,
+    request_close, show_and_focus, SingleInstanceGuard,
 };
