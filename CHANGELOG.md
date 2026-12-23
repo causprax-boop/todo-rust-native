@@ -2,6 +2,16 @@
 
 All notable changes to **Tasks (`todo-rust-native`)** are documented in this file.
 
+## [0.6.0] - 2026-12-23
+
+### Added
+- **2D Cat App Icon:** Replaced the checkmark icon with a cute flat 2D vector cat icon across the window, taskbar, system tray, Windows toast notifications, and installer (`tasks.ico` 16–256px).
+- **2D Cat Mood Icons for tasks:**
+  - **Sleeping cat (`CatMood::Sleep`):** Completed tasks & "All tasks sleeping!" empty state (closed eyes + floating `z`).
+  - **Active cat (`CatMood::Active`):** Normal active tasks (bright sparkly eyes, pink ears/nose & whiskers).
+  - **Hurry cat (`CatMood::Hurry`):** Overdue & High-priority tasks (red alert body, wide eyes, surprised mouth & `!`).
+- **Dynamic Header Cat Mascot:** Changes mood automatically based on your list (Hurry if any overdue, Sleep when all done, Active otherwise), with matching cat status subtitle.
+
 ## [0.5.0] - 2026-12-23
 
 ### Removed

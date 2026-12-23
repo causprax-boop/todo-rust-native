@@ -1,6 +1,13 @@
 use crate::model::AccentColor;
 use crate::theme::M3Palette;
-use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CatMood {
+    Sleep,
+    Active,
+    Hurry,
+}
 
 #[derive(Clone, Copy)]
 pub enum Icon {
@@ -29,7 +36,13 @@ pub fn icon_button(
         if response.hovered() {
             painter.circle_filled(rect.center(), size * 0.5, hover_bg);
         }
-        paint_icon(painter, icon, rect.center(), fg, if response.hovered() { hover_bg } else { rest_bg });
+        paint_icon(
+            painter,
+            icon,
+            rect.center(),
+            fg,
+            if response.hovered() { hover_bg } else { rest_bg },
+        );
     }
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -111,7 +124,10 @@ pub fn paint_icon(painter: &egui::Painter, icon: Icon, c: Pos2, fg: Color32, bg:
             painter.line_segment([Pos2::new(c.x + d, c.y - d), Pos2::new(c.x - d, c.y + d)], s);
         }
         Icon::Calendar => {
-            let r = Rect::from_min_max(Pos2::new(c.x - 6.0, c.y - 5.0), Pos2::new(c.x + 6.0, c.y + 6.0));
+            let r = Rect::from_min_max(
+                Pos2::new(c.x - 6.0, c.y - 5.0),
+                Pos2::new(c.x + 6.0, c.y + 6.0),
+            );
             painter.rect_stroke(r, CornerRadius::same(2), s, StrokeKind::Inside);
             painter.line_segment([Pos2::new(c.x - 6.0, c.y - 1.5), Pos2::new(c.x + 6.0, c.y - 1.5)], s);
             painter.line_segment([Pos2::new(c.x - 3.0, c.y - 7.0), Pos2::new(c.x - 3.0, c.y - 3.6)], s);
@@ -120,15 +136,127 @@ pub fn paint_icon(painter: &egui::Painter, icon: Icon, c: Pos2, fg: Color32, bg:
     }
 }
 
-pub fn paint_brand_badge(painter: &egui::Painter, rect: Rect, bg: Color32, fg: Color32) {
-    painter.rect_filled(rect, CornerRadius::same(12), bg);
+/// Paints a cute flat 2D cat face for Sleep, Active, or Hurry moods.
+pub fn paint_cat_face(
+    painter: &egui::Painter,
+    rect: Rect,
+    mood: CatMood,
+    body_color: Color32,
+    ear_inner_color: Color32,
+    ink_color: Color32,
+    accent_color: Color32,
+) {
     let c = rect.center();
-    let s = Stroke::new(2.8_f32, fg);
-    let p0 = Pos2::new(c.x - 8.5, c.y + 0.5);
-    let p1 = Pos2::new(c.x - 2.3, c.y + 6.8);
-    let p2 = Pos2::new(c.x + 8.8, c.y - 6.0);
-    painter.line_segment([p0, p1], s);
-    painter.line_segment([p1, p2], s);
+    let u = rect.width().min(rect.height()) / 32.0; // normalized to 32x32 design space
+    let pt = |dx: f32, dy: f32| Pos2::new(c.x + dx * u, c.y + dy * u);
+
+    // Subtle ear shift when hurried/alert
+    let ear_tilt = if mood == CatMood::Hurry { 1.3 } else { 0.0 };
+
+    // Left & right triangular ears
+    let left_ear = vec![
+        pt(-10.5, 1.0),
+        pt(-9.6 - ear_tilt, -10.8),
+        pt(-1.8, -3.6),
+    ];
+    let right_ear = vec![
+        pt(10.5, 1.0),
+        pt(9.6 + ear_tilt, -10.8),
+        pt(1.8, -3.6),
+    ];
+    painter.add(Shape::convex_polygon(left_ear, body_color, Stroke::NONE));
+    painter.add(Shape::convex_polygon(right_ear, body_color, Stroke::NONE));
+
+    // Inner ear triangles
+    let left_in = vec![pt(-8.2, -1.6), pt(-7.8 - ear_tilt * 0.7, -7.8), pt(-3.8, -4.0)];
+    let right_in = vec![pt(8.2, -1.6), pt(7.8 + ear_tilt * 0.7, -7.8), pt(3.8, -4.0)];
+    painter.add(Shape::convex_polygon(left_in, ear_inner_color, Stroke::NONE));
+    painter.add(Shape::convex_polygon(right_in, ear_inner_color, Stroke::NONE));
+
+    // Rounded head silhouette (wide ellipse approximated with circle + stretch via oval rect)
+    let head = Rect::from_center_size(pt(0.0, 2.2), Vec2::new(22.4 * u, 17.6 * u));
+    painter.rect_filled(head, CornerRadius::same((8.8 * u).round().clamp(2.0, 255.0) as u8), body_color);
+
+    let line_w = (1.5 * u).max(1.0);
+    let ink_stroke = Stroke::new(line_w, ink_color);
+
+    match mood {
+        CatMood::Sleep => {
+            // Peaceful closed curved eyes (⌣ ⌣)
+            for sx in [-4.5_f32, 4.5] {
+                painter.line_segment([pt(sx - 2.2, 0.8), pt(sx, 2.2)], ink_stroke);
+                painter.line_segment([pt(sx, 2.2), pt(sx + 2.2, 0.8)], ink_stroke);
+            }
+            // Tiny serene nose
+            painter.circle_filled(pt(0.0, 4.4), (1.1 * u).max(0.9), ear_inner_color);
+            // Floating crisp 'z' at top-right
+            let z_stroke = Stroke::new((1.25 * u).max(0.9), accent_color);
+            let z0 = pt(8.2, -11.5);
+            let z1 = pt(12.2, -11.5);
+            let z2 = pt(8.2, -7.3);
+            let z3 = pt(12.2, -7.3);
+            painter.line_segment([z0, z1], z_stroke);
+            painter.line_segment([z1, z2], z_stroke);
+            painter.line_segment([z2, z3], z_stroke);
+        }
+        CatMood::Active => {
+            // Bright alert round eyes with tiny sparkle
+            for sx in [-4.6_f32, 4.6] {
+                painter.circle_filled(pt(sx, 1.2), (1.85 * u).max(1.1), ink_color);
+                painter.circle_filled(pt(sx - 0.55, 0.55), (0.65 * u).max(0.5), body_color);
+            }
+            // Pink nose
+            painter.add(Shape::convex_polygon(
+                vec![pt(-1.6, 3.6), pt(1.6, 3.6), pt(0.0, 5.2)],
+                ear_inner_color,
+                Stroke::NONE,
+            ));
+            // Cute smiling whiskers/mouth
+            painter.line_segment([pt(0.0, 5.2), pt(-2.1, 6.8)], ink_stroke);
+            painter.line_segment([pt(0.0, 5.2), pt(2.1, 6.8)], ink_stroke);
+            // Whiskers
+            let ws = Stroke::new((0.95 * u).max(0.7), ink_color);
+            painter.line_segment([pt(-13.0, 2.8), pt(-8.5, 3.5)], ws);
+            painter.line_segment([pt(-12.6, 5.8), pt(-8.5, 5.2)], ws);
+            painter.line_segment([pt(13.0, 2.8), pt(8.5, 3.5)], ws);
+            painter.line_segment([pt(12.6, 5.8), pt(8.5, 5.2)], ws);
+        }
+        CatMood::Hurry => {
+            // Startled wide eyes with white glint
+            for sx in [-4.8_f32, 4.8] {
+                painter.circle_filled(pt(sx, 1.0), (2.35 * u).max(1.4), ink_color);
+                painter.circle_filled(pt(sx - 0.7, 0.25), (0.85 * u).max(0.6), Color32::WHITE);
+            }
+            // Surprised open 'o' mouth
+            painter.circle_filled(pt(0.0, 5.8), (1.7 * u).max(1.1), ink_color);
+            painter.circle_filled(pt(0.0, 6.2), (0.85 * u).max(0.6), ear_inner_color);
+            // Urgent exclamation mark badge at top-right!
+            let bang_stroke = Stroke::new((2.1 * u).max(1.3), accent_color);
+            painter.line_segment([pt(12.2, -12.0), pt(12.2, -6.4)], bang_stroke);
+            painter.circle_filled(pt(12.2, -3.6), (1.25 * u).max(0.9), accent_color);
+        }
+    }
+}
+
+/// Paints the rounded header mascot badge containing our 2D cat matching the current list mood.
+pub fn paint_brand_cat_badge(
+    painter: &egui::Painter,
+    rect: Rect,
+    mood: CatMood,
+    p: &M3Palette,
+) {
+    let bg = match mood {
+        CatMood::Hurry => p.error,
+        CatMood::Sleep => p.success,
+        CatMood::Active => p.primary,
+    };
+    painter.rect_filled(rect, CornerRadius::same(12), bg);
+
+    let inner = rect.shrink(rect.width() * 0.14);
+    let pink = Color32::from_rgb(244, 143, 177);
+    let ink = Color32::from_rgb(22, 38, 68);
+    let accent = Color32::from_rgb(255, 240, 138);
+    paint_cat_face(painter, inner, mood, Color32::WHITE, pink, ink, accent);
 }
 
 pub fn paint_clock_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
@@ -139,63 +267,113 @@ pub fn paint_clock_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
     painter.line_segment([c, Pos2::new(c.x + 2.8, c.y + 1.0)], s);
 }
 
-pub fn paint_check_large(painter: &egui::Painter, rect: Rect, color: Color32) {
-    let c = rect.center();
-    let s = Stroke::new(2.4_f32, color);
-    let p0 = Pos2::new(c.x - 8.5, c.y + 0.5);
-    let p1 = Pos2::new(c.x - 2.5, c.y + 6.5);
-    let p2 = Pos2::new(c.x + 9.0, c.y - 5.5);
-    painter.line_segment([p0, p1], s);
-    painter.line_segment([p1, p2], s);
-}
-
+/// Builds the 64x64 RGBA window/tray icon matching our upright 2D cat face.
 pub fn build_app_icon_rgba(accent: AccentColor) -> (Vec<u8>, u32, u32) {
     let size = 64_u32;
     let mut rgba = vec![0_u8; (size * size * 4) as usize];
-    let radius = 14.0_f32;
     let c = M3Palette::accent_swatch(accent);
-    let bg = [c.r(), c.g(), c.b()];
+    let bg = [c.r() as f32, c.g() as f32, c.b() as f32];
+    let white = [255.0_f32, 255.0, 255.0];
+    let pink = [244.0_f32, 143.0, 177.0];
+    let ink = [22.0_f32, 38.0, 68.0];
+    let radius = 14.0_f32;
 
-    let dist_to_segment = |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32| -> f32 {
+    let sd_circle = |px: f32, py: f32, cx: f32, cy: f32, r: f32| -> f32 {
+        (px - cx).hypot(py - cy) - r
+    };
+    let sd_ellipse = |px: f32, py: f32, cx: f32, cy: f32, rx: f32, ry: f32| -> f32 {
+        let nx = (px - cx) / rx;
+        let ny = (py - cy) / ry;
+        (nx.hypot(ny) - 1.0) * rx.min(ry)
+    };
+    let sd_triangle =
+        |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32| -> f32 {
+            let edge = |x1: f32, y1: f32, x2: f32, y2: f32| -> (f32, f32) {
+                let ex = x2 - x1;
+                let ey = y2 - y1;
+                let wx = px - x1;
+                let wy = py - y1;
+                let t = ((wx * ex + wy * ey) / (ex * ex + ey * ey)).clamp(0.0, 1.0);
+                let dx = wx - ex * t;
+                let dy = wy - ey * t;
+                (dx * dx + dy * dy, ex * wy - ey * wx)
+            };
+            let (d1, c1) = edge(ax, ay, bx, by);
+            let (d2, c2) = edge(bx, by, cx, cy);
+            let (d3, c3) = edge(cx, cy, ax, ay);
+            let dist = d1.min(d2).min(d3).sqrt();
+            let inside = (c1 >= 0.0 && c2 >= 0.0 && c3 >= 0.0)
+                || (c1 <= 0.0 && c2 <= 0.0 && c3 <= 0.0);
+            if inside { -dist } else { dist }
+        };
+    let sd_seg = |px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32| -> f32 {
         let abx = bx - ax;
         let aby = by - ay;
-        let len_sq = abx * abx + aby * aby;
-        let t = (((px - ax) * abx + (py - ay) * aby) / len_sq).clamp(0.0, 1.0);
-        let dx = px - (ax + t * abx);
-        let dy = py - (ay + t * aby);
-        (dx * dx + dy * dy).sqrt()
+        let t = (((px - ax) * abx + (py - ay) * aby) / (abx * abx + aby * aby)).clamp(0.0, 1.0);
+        (px - (ax + t * abx)).hypot(py - (ay + t * aby))
+    };
+    let cov = |sd: f32| -> f32 { (0.5 - sd / 0.85).clamp(0.0, 1.0) };
+    let blend = |dst: [f32; 3], src: [f32; 3], a: f32| -> [f32; 3] {
+        [
+            dst[0] * (1.0 - a) + src[0] * a,
+            dst[1] * (1.0 - a) + src[1] * a,
+            dst[2] * (1.0 - a) + src[2] * a,
+        ]
     };
 
     for y in 0..size {
+        let py = y as f32 + 0.5;
         for x in 0..size {
             let px = x as f32 + 0.5;
-            let py = y as f32 + 0.5;
-
             let qx = (px - 32.0).abs() - (30.0 - radius);
             let qy = (py - 32.0).abs() - (30.0 - radius);
-            let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt()
-                + qx.max(qy).min(0.0)
-                - radius;
+            let outside = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - radius;
             let alpha = (0.5 - outside).clamp(0.0, 1.0);
             if alpha <= 0.0 {
                 continue;
             }
 
-            let d1 = dist_to_segment(px, py, 19.0, 33.5, 28.5, 43.0);
-            let d2 = dist_to_segment(px, py, 28.5, 43.0, 46.5, 23.0);
-            let d_check = d1.min(d2);
-            let check_mix = (3.8 - d_check).clamp(0.0, 1.0);
+            let mut col = bg;
 
-            let r = (bg[0] as f32 * (1.0 - check_mix) + 255.0 * check_mix) as u8;
-            let g = (bg[1] as f32 * (1.0 - check_mix) + 255.0 * check_mix) as u8;
-            let b = (bg[2] as f32 * (1.0 - check_mix) + 255.0 * check_mix) as u8;
-            let a = (alpha * 255.0) as u8;
+            let d_head = sd_ellipse(px, py, 32.0, 38.0, 18.2, 14.5);
+            let d_ear_l = sd_triangle(px, py, 15.2, 35.0, 16.8, 15.0, 29.8, 26.8) - 1.4;
+            let d_ear_r = sd_triangle(px, py, 48.8, 35.0, 47.2, 15.0, 34.2, 26.8) - 1.4;
+            col = blend(col, white, cov(d_head.min(d_ear_l).min(d_ear_r)));
+
+            let d_in_l = sd_triangle(px, py, 19.0, 30.0, 19.2, 19.8, 26.2, 26.0) - 0.8;
+            let d_in_r = sd_triangle(px, py, 45.0, 30.0, 44.8, 19.8, 37.8, 26.0) - 0.8;
+            col = blend(col, pink, cov(d_in_l.min(d_in_r)));
+
+            let d_eye_l = sd_circle(px, py, 25.2, 36.2, 2.55);
+            let d_eye_r = sd_circle(px, py, 38.8, 36.2, 2.55);
+            col = blend(col, ink, cov(d_eye_l.min(d_eye_r)));
+
+            let d_glint_l = sd_circle(px, py, 24.4, 35.3, 0.9);
+            let d_glint_r = sd_circle(px, py, 38.0, 35.3, 0.9);
+            col = blend(col, white, cov(d_glint_l.min(d_glint_r)));
+
+            let d_blush_l = sd_ellipse(px, py, 20.6, 40.8, 2.6, 1.5);
+            let d_blush_r = sd_ellipse(px, py, 43.4, 40.8, 2.6, 1.5);
+            col = blend(col, pink, cov(d_blush_l.min(d_blush_r)) * 0.65);
+
+            let d_nose = sd_triangle(px, py, 29.8, 39.2, 34.2, 39.2, 32.0, 41.8) - 0.35;
+            col = blend(col, pink, cov(d_nose));
+
+            let d_m1 = sd_seg(px, py, 32.0, 41.8, 29.3, 43.9) - 0.85;
+            let d_m2 = sd_seg(px, py, 32.0, 41.8, 34.7, 43.9) - 0.85;
+            col = blend(col, ink, cov(d_m1.min(d_m2)));
+
+            let d_w1 = sd_seg(px, py, 10.5, 38.6, 19.6, 39.8) - 0.72;
+            let d_w2 = sd_seg(px, py, 11.2, 43.0, 19.6, 42.2) - 0.72;
+            let d_w3 = sd_seg(px, py, 53.5, 38.6, 44.4, 39.8) - 0.72;
+            let d_w4 = sd_seg(px, py, 52.8, 43.0, 44.4, 42.2) - 0.72;
+            col = blend(col, ink, cov(d_w1.min(d_w2).min(d_w3).min(d_w4)) * 0.65);
 
             let idx = ((y * size + x) * 4) as usize;
-            rgba[idx] = r;
-            rgba[idx + 1] = g;
-            rgba[idx + 2] = b;
-            rgba[idx + 3] = a;
+            rgba[idx] = col[0].round() as u8;
+            rgba[idx + 1] = col[1].round() as u8;
+            rgba[idx + 2] = col[2].round() as u8;
+            rgba[idx + 3] = (alpha * 255.0).round() as u8;
         }
     }
 

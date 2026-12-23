@@ -13,8 +13,8 @@ use eframe::egui::{
     Layout, Margin, Pos2, Rect, RichText, Sense, Shadow, Stroke, Vec2, ViewportCommand,
 };
 use icons::{
-    build_app_icon_rgba, icon_button, paint_brand_badge, paint_check_large, paint_clock_icon,
-    paint_icon, Icon,
+    build_app_icon_rgba, icon_button, paint_brand_cat_badge, paint_cat_face, paint_clock_icon,
+    paint_icon, CatMood, Icon,
 };
 use model::{
     days_in_month, export_backup, format_friendly_due, get_data_dir, is_task_overdue,
@@ -595,27 +595,40 @@ impl eframe::App for TodoApp {
                 bottom: 4,
             }))
             .show(ctx, |ui| {
-                // Header
+                // Header with dynamic 2D cat mascot matching your task mood
+                let header_mood = if total > 0 && active == 0 {
+                    CatMood::Sleep
+                } else if overdue_count > 0 {
+                    CatMood::Hurry
+                } else {
+                    CatMood::Active
+                };
                 ui.horizontal(|ui| {
                     let (logo_rect, _) =
-                        ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
-                    paint_brand_badge(ui.painter(), logo_rect, p.primary, p.on_primary);
+                        ui.allocate_exact_size(Vec2::splat(42.0), Sense::hover());
+                    paint_brand_cat_badge(ui.painter(), logo_rect, header_mood, &p);
 
                     ui.add_space(4.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
                         ui.label(bold_text("Tasks", 23.0, p.on_surface));
                         let subtitle = if total == 0 {
-                            "Organize your day".to_string()
+                            "Meow! Add a task to start".to_string()
                         } else if active == 0 {
-                            "All caught up — nice work!".to_string()
+                            "Purrfect — all tasks sleeping!".to_string()
+                        } else if overdue_count > 0 {
+                            format!("{overdue_count} hurry  ·  {active} active  ·  {completed} sleeping")
                         } else {
-                            format!("{active} active  ·  {completed} of {total} done")
+                            format!("{active} active  ·  {completed} sleeping")
                         };
                         ui.label(
                             RichText::new(subtitle)
                                 .size(12.2)
-                                .color(p.on_surface_variant),
+                                .color(if overdue_count > 0 {
+                                    p.error
+                                } else {
+                                    p.on_surface_variant
+                                }),
                         );
                     });
 
@@ -1010,7 +1023,7 @@ impl TodoApp {
                         }
                     }
                     ui.label(
-                        RichText::new("v0.5.0  ·  Atomic JSON saves")
+                        RichText::new("v0.6.0  ·  2D cat icons")
                             .size(11.5)
                             .color(p.muted),
                     );
@@ -1349,45 +1362,55 @@ impl TodoApp {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.vertical_centered(|ui| {
-                                let (circle_rect, _) =
-                                    ui.allocate_exact_size(Vec2::splat(52.0), Sense::hover());
-                                let all_done = self.filter == Filter::Active
-                                    && total > 0
-                                    && query.is_empty();
+                                let (cat_rect, _) =
+                                    ui.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
+                                let empty_mood = if self.filter == Filter::Completed
+                                    || (self.filter == Filter::Active
+                                        && total > 0
+                                        && query.is_empty())
+                                {
+                                    CatMood::Sleep
+                                } else {
+                                    CatMood::Active
+                                };
                                 ui.painter().circle_filled(
-                                    circle_rect.center(),
-                                    26.0,
-                                    if all_done {
+                                    cat_rect.center(),
+                                    32.0,
+                                    if empty_mood == CatMood::Sleep {
                                         p.success_container
                                     } else {
                                         p.primary_container
                                     },
                                 );
-                                paint_check_large(
+                                paint_cat_face(
                                     ui.painter(),
-                                    circle_rect,
-                                    if all_done {
-                                        p.on_success_container
+                                    cat_rect.shrink(9.0),
+                                    empty_mood,
+                                    Color32::WHITE,
+                                    Color32::from_rgb(244, 143, 177),
+                                    Color32::from_rgb(22, 38, 68),
+                                    if empty_mood == CatMood::Sleep {
+                                        p.success
                                     } else {
                                         p.primary
                                     },
                                 );
                                 ui.add_space(12.0);
                                 let (title, desc) = if !query.is_empty() {
-                                    ("No matching tasks", "Try a different search keyword.")
+                                    ("No matching tasks", "The cat couldn't find that keyword.")
                                 } else {
                                     match self.filter {
                                         Filter::All => (
                                             "No tasks yet",
-                                            "Type something above to add your first task.",
+                                            "Type something above to wake up your first task.",
                                         ),
                                         Filter::Active => (
-                                            "All caught up!",
-                                            "You've completed every active task.",
+                                            "All tasks sleeping!",
+                                            "Purrfect — you finished everything.",
                                         ),
                                         Filter::Completed => (
-                                            "Nothing completed yet",
-                                            "Check off a task to see it here.",
+                                            "No sleepy cats yet",
+                                            "Click a cat icon on a task to complete it.",
                                         ),
                                     }
                                 };
@@ -1447,6 +1470,7 @@ impl TodoApp {
                                     ui,
                                     id,
                                     &mut checked_val,
+                                    is_overdue || task.priority == Priority::High,
                                     &mut self.editing_text,
                                     &mut self.editing_notes,
                                     &mut self.editing_due,
@@ -1470,7 +1494,14 @@ impl TodoApp {
                                     ui.spacing_mut().item_spacing.x = 10.0;
 
                                     let mut checked_val = task.completed;
-                                    if m3_checkbox(ui, &mut checked_val, p).changed() {
+                                    let mood = if task.completed {
+                                        CatMood::Sleep
+                                    } else if is_overdue || task.priority == Priority::High {
+                                        CatMood::Hurry
+                                    } else {
+                                        CatMood::Active
+                                    };
+                                    if cat_status_button(ui, &mut checked_val, mood, p).changed() {
                                         toggle_req = Some((id, checked_val));
                                     }
 
@@ -1733,6 +1764,7 @@ fn render_edit_card_body(
     ui: &mut egui::Ui,
     task_id: u128,
     checked: &mut bool,
+    urgent: bool,
     editing_text: &mut String,
     editing_notes: &mut String,
     editing_due: &mut String,
@@ -1747,7 +1779,14 @@ fn render_edit_card_body(
     let mut toggled = false;
 
     ui.horizontal(|ui| {
-        if m3_checkbox(ui, checked, p).changed() {
+        let mood = if *checked {
+            CatMood::Sleep
+        } else if urgent {
+            CatMood::Hurry
+        } else {
+            CatMood::Active
+        };
+        if cat_status_button(ui, checked, mood, p).changed() {
             toggled = true;
         }
         ui.add_space(4.0);
@@ -2112,8 +2151,13 @@ fn pill_badge(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) {
         });
 }
 
-fn m3_checkbox(ui: &mut egui::Ui, checked: &mut bool, p: &M3Palette) -> egui::Response {
-    let size = Vec2::splat(26.0);
+fn cat_status_button(
+    ui: &mut egui::Ui,
+    checked: &mut bool,
+    mood: CatMood,
+    p: &M3Palette,
+) -> egui::Response {
+    let size = Vec2::splat(34.0);
     let (rect, mut response) = ui.allocate_exact_size(size, Sense::click());
     if response.clicked() {
         *checked = !*checked;
@@ -2123,34 +2167,50 @@ fn m3_checkbox(ui: &mut egui::Ui, checked: &mut bool, p: &M3Palette) -> egui::Re
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         let center = rect.center();
-        let radius = 10.0_f32;
+
+        let (halo, body, ear_inner, ink, accent, tip) = match mood {
+            CatMood::Sleep => (
+                p.success_container,
+                if p.dark {
+                    Color32::from_rgb(100, 115, 112)
+                } else {
+                    Color32::from_rgb(189, 214, 198)
+                },
+                Color32::from_rgb(235, 178, 196),
+                Color32::from_rgb(38, 52, 48),
+                p.success,
+                "Sleeping (done) — click to reopen",
+            ),
+            CatMood::Active => (
+                p.primary_container,
+                if p.dark {
+                    Color32::from_rgb(228, 236, 252)
+                } else {
+                    p.primary_container
+                },
+                Color32::from_rgb(244, 143, 177),
+                Color32::from_rgb(18, 42, 86),
+                p.primary,
+                "Active task — click to complete",
+            ),
+            CatMood::Hurry => (
+                p.error_container,
+                p.error,
+                Color32::from_rgb(252, 200, 208),
+                Color32::from_rgb(56, 12, 12),
+                p.error,
+                "Hurry! Overdue or high priority — click to complete",
+            ),
+        };
 
         if response.hovered() {
-            let halo = if *checked {
-                p.primary_container
-            } else {
-                p.surface_container
-            };
-            painter.circle_filled(center, 14.5, halo);
+            painter.circle_filled(center, 17.0, halo);
+        } else {
+            painter.circle_filled(center, 15.5, halo.gamma_multiply(0.55));
         }
 
-        if *checked {
-            painter.circle_filled(center, radius, p.primary);
-            let pts = [
-                Pos2::new(center.x - 4.2, center.y + 0.3),
-                Pos2::new(center.x - 1.1, center.y + 3.4),
-                Pos2::new(center.x + 4.4, center.y - 3.0),
-            ];
-            painter.line_segment([pts[0], pts[1]], Stroke::new(2.1_f32, p.on_primary));
-            painter.line_segment([pts[1], pts[2]], Stroke::new(2.1_f32, p.on_primary));
-        } else {
-            let stroke_color = if response.hovered() {
-                p.primary
-            } else {
-                p.outline
-            };
-            painter.circle_stroke(center, radius, Stroke::new(1.8_f32, stroke_color));
-        }
+        paint_cat_face(painter, rect.shrink(3.0), mood, body, ear_inner, ink, accent);
+        response = response.on_hover_text(tip);
     }
 
     response.on_hover_cursor(CursorIcon::PointingHand)
