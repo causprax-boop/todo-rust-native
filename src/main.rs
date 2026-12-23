@@ -8,12 +8,12 @@ mod theme;
 use auto_launch::{AutoLaunch, AutoLaunchBuilder};
 use chrono::{Datelike, Duration as ChronoDuration, Local, NaiveDate, NaiveDateTime, NaiveTime};
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, FontFamily, FontId, Frame, IconData, Layout, Margin, Pos2,
-    Rect, RichText, Sense, Shadow, Stroke, Vec2, ViewportCommand,
+    self, Align, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, IconData, Key,
+    Layout, Margin, Pos2, Rect, RichText, Sense, Shadow, Stroke, Vec2, ViewportCommand,
 };
 use icons::{
     build_app_icon_rgba, icon_button, paint_brand_badge, paint_check_large, paint_clock_icon,
-    paint_icon, Icon,
+    paint_grip_dots, paint_icon, Icon,
 };
 use model::{
     days_in_month, export_backup, format_friendly_due, get_data_dir, is_task_overdue,
@@ -23,7 +23,7 @@ use model::{
 };
 use notify_rust::Notification;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -31,15 +31,18 @@ use theme::{bold_text, install_modern_fonts, semibold_text, M3Palette};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
+const IN_PROGRESS_WIP_LIMIT: usize = 4;
+
 // ============================================================================
 // Shared Background State (Reminders + System Tray)
 // ============================================================================
 
 struct SharedState {
     tasks: Vec<Task>,
-    settings: UiSettings,
+    notifications_enabled: bool,
     save_path: PathBuf,
     quit_requested: bool,
+    version: u64,
 }
 
 #[derive(Clone)]
@@ -66,8 +69,8 @@ impl DatePickerState {
             year: now.year(),
             month: now.month(),
             selected_day: now.day(),
-            hour: now.hour().min(23),
-            minute: (now.minute() / 5) * 5,
+            hour: chrono::Timelike::hour(&now).min(23),
+            minute: (chrono::Timelike::minute(&now) / 5) * 5,
         }
     }
 
@@ -81,25 +84,17 @@ impl DatePickerState {
     }
 }
 
-trait TimeHour {
-    fn hour(&self) -> u32;
-    fn minute(&self) -> u32;
-}
-
-impl TimeHour for NaiveDateTime {
-    fn hour(&self) -> u32 {
-        chrono::Timelike::hour(self)
-    }
-    fn minute(&self) -> u32 {
-        chrono::Timelike::minute(self)
-    }
-}
-
 // ============================================================================
-// Main Application Struct
+// Main Application Struct (Zero-Clone Local Cache)
 // ============================================================================
 
 struct TodoApp {
+    // Local cache avoids locking/cloning Vec<Task> on every frame
+    tasks: Vec<Task>,
+    settings: UiSettings,
+    palette: M3Palette,
+    seen_version: u64,
+
     shared: Arc<Mutex<SharedState>>,
     settings_path: PathBuf,
     auto_launch_path: Option<String>,
@@ -117,6 +112,7 @@ struct TodoApp {
     new_recurrence: Recurrence,
     new_notes: String,
     show_composer_notes: bool,
+    composer_expanded_board: bool,
     picker: DatePickerState,
     input_error: Option<String>,
 
@@ -124,16 +120,19 @@ struct TodoApp {
     filter: Filter,
     category_filter: Option<Category>,
     search_query: String,
+    search_focus_requested: bool,
     sort_order: SortOrder,
 
     // Inline editing state
     editing_id: Option<u128>,
     editing_text: String,
     editing_due: String,
+    editing_status: TaskStatus,
     editing_priority: Priority,
     editing_category: Category,
     editing_recurrence: Recurrence,
     editing_notes: String,
+    editing_error: Option<String>,
 
     // UI overlays
     show_settings: bool,
@@ -144,6 +143,7 @@ struct TodoApp {
     dragging_task_id: Option<u128>,
     kanban_quick_add_col: Option<TaskStatus>,
     kanban_quick_add_text: String,
+    kanban_quick_add_needs_focus: bool,
 }
 
 impl TodoApp {
@@ -154,20 +154,24 @@ impl TodoApp {
 
         let tasks = load_tasks(&save_path);
         let settings = load_settings(&settings_path);
+        let palette = M3Palette::from_config(settings.dark_mode, settings.accent);
         let auto_launch_path = std::env::current_exe()
             .ok()
             .map(|p| p.to_string_lossy().to_string());
 
-        let autostart_enabled = build_auto_launcher(auto_launch_path.as_deref(), settings.start_minimized)
-            .and_then(|a| a.is_enabled().ok())
-            .unwrap_or(false);
+        let autostart_enabled =
+            build_auto_launcher(auto_launch_path.as_deref(), settings.start_minimized)
+                .and_then(|a| a.is_enabled().ok())
+                .unwrap_or(false);
 
         install_modern_fonts(&cc.egui_ctx);
-        M3Palette::from_config(settings.dark_mode, settings.accent).apply(&cc.egui_ctx);
+        palette.apply(&cc.egui_ctx);
 
-        // Send startup pending summary notification
         if settings.notifications_enabled {
-            let active_count = tasks.iter().filter(|t| !t.completed).count();
+            let active_count = tasks
+                .iter()
+                .filter(|t| t.effective_status() != TaskStatus::Done)
+                .count();
             if active_count > 0 {
                 send_notification(
                     "Pending Tasks",
@@ -200,13 +204,13 @@ impl TodoApp {
         let pending_hide_on_start = start_minimized_arg && tray_icon.is_some();
 
         let shared = Arc::new(Mutex::new(SharedState {
-            tasks,
-            settings,
+            tasks: tasks.clone(),
+            notifications_enabled: settings.notifications_enabled,
             save_path,
             quit_requested: false,
+            version: 0,
         }));
 
-        // Background thread: handles due reminders AND tray events even while hidden
         let stop_bg = Arc::new(AtomicBool::new(false));
         spawn_background_worker(
             Arc::clone(&shared),
@@ -215,6 +219,10 @@ impl TodoApp {
         );
 
         Self {
+            tasks,
+            settings,
+            palette,
+            seen_version: 0,
             shared,
             settings_path,
             auto_launch_path,
@@ -228,46 +236,81 @@ impl TodoApp {
             new_recurrence: Recurrence::None,
             new_notes: String::new(),
             show_composer_notes: false,
+            composer_expanded_board: false,
             picker: DatePickerState::from_now(),
             input_error: None,
             filter: Filter::All,
             category_filter: None,
             search_query: String::new(),
+            search_focus_requested: false,
             sort_order: SortOrder::Manual,
             editing_id: None,
             editing_text: String::new(),
             editing_due: String::new(),
+            editing_status: TaskStatus::Todo,
             editing_priority: Priority::Medium,
             editing_category: Category::None,
             editing_recurrence: Recurrence::None,
             editing_notes: String::new(),
+            editing_error: None,
             show_settings: false,
             toast: None,
             pending_hide_on_start,
             dragging_task_id: None,
             kanban_quick_add_col: None,
             kanban_quick_add_text: String::new(),
+            kanban_quick_add_needs_focus: false,
         }
     }
 
-    fn settings(&self) -> UiSettings {
-        self.shared.lock().unwrap().settings.clone()
+    /// Pulls changes only if the background reminder worker bumped `version`.
+    fn sync_from_background(&mut self) {
+        if let Ok(state) = self.shared.lock() {
+            if state.version != self.seen_version {
+                self.tasks = state.tasks.clone();
+                self.seen_version = state.version;
+            }
+        }
     }
 
-    fn update_settings(&self, ctx: &egui::Context, f: impl FnOnce(&mut UiSettings)) {
-        let (new_settings, reapply) = {
-            let mut state = self.shared.lock().unwrap();
-            let prev_dark = state.settings.dark_mode;
-            let prev_accent = state.settings.accent;
-            f(&mut state.settings);
-            save_settings_to_disk(&self.settings_path, &state.settings);
-            (
-                state.settings.clone(),
-                prev_dark != state.settings.dark_mode || prev_accent != state.settings.accent,
-            )
-        };
-        if reapply {
-            M3Palette::from_config(new_settings.dark_mode, new_settings.accent).apply(ctx);
+    /// Atomically persists `self.tasks` and syncs the background worker snapshot.
+    fn persist_tasks(&mut self) {
+        if let Ok(mut state) = self.shared.lock() {
+            save_tasks_to_disk(&state.save_path, &self.tasks);
+            state.tasks = self.tasks.clone();
+            state.version += 1;
+            self.seen_version = state.version;
+        }
+    }
+
+    fn update_settings(&mut self, ctx: &egui::Context, f: impl FnOnce(&mut UiSettings)) {
+        let prev_dark = self.settings.dark_mode;
+        let prev_accent = self.settings.accent;
+        f(&mut self.settings);
+        save_settings_to_disk(&self.settings_path, &self.settings);
+
+        if let Ok(mut state) = self.shared.lock() {
+            state.notifications_enabled = self.settings.notifications_enabled;
+        }
+        if prev_dark != self.settings.dark_mode || prev_accent != self.settings.accent {
+            self.palette = M3Palette::from_config(self.settings.dark_mode, self.settings.accent);
+            self.palette.apply(ctx);
+        }
+    }
+
+    fn set_view_mode(&mut self, ctx: &egui::Context, kanban: bool) {
+        if self.settings.kanban_view == kanban {
+            return;
+        }
+        self.dragging_task_id = None;
+        self.kanban_quick_add_col = None;
+        self.update_settings(ctx, |s| s.kanban_view = kanban);
+
+        let cur_w = ctx.screen_rect().width();
+        if kanban && cur_w < 880.0 {
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(980.0, 740.0)));
+        } else if !kanban && cur_w > 720.0 {
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(540.0, 720.0)));
         }
     }
 
@@ -297,6 +340,23 @@ impl TodoApp {
         });
     }
 
+    fn begin_edit(&mut self, task: &Task) {
+        self.editing_id = Some(task.id);
+        self.editing_text = task.text.clone();
+        self.editing_due = task.due_at.clone().unwrap_or_default();
+        self.editing_status = task.effective_status();
+        self.editing_priority = task.priority;
+        self.editing_category = task.category;
+        self.editing_recurrence = task.recurrence;
+        self.editing_notes = task.notes.clone();
+        self.editing_error = None;
+    }
+
+    fn cancel_edit(&mut self) {
+        self.editing_id = None;
+        self.editing_error = None;
+    }
+
     fn add_task(&mut self) {
         let text = self.new_task_text.trim().to_string();
         if text.is_empty() {
@@ -311,9 +371,8 @@ impl TodoApp {
         };
         self.input_error = None;
 
-        let id = next_id();
         let task = Task {
-            id,
+            id: next_id(),
             text: text.clone(),
             completed: false,
             status: Some(TaskStatus::Todo),
@@ -325,12 +384,8 @@ impl TodoApp {
             notes: self.new_notes.trim().to_string(),
         };
 
-        let notify = {
-            let mut state = self.shared.lock().unwrap();
-            state.tasks.insert(0, task);
-            save_tasks_to_disk(&state.save_path, &state.tasks);
-            state.settings.notifications_enabled
-        };
+        self.tasks.insert(0, task);
+        self.persist_tasks();
 
         self.new_task_text.clear();
         self.new_due_text.clear();
@@ -339,12 +394,104 @@ impl TodoApp {
         self.show_composer_notes = false;
         self.picker.open = false;
 
-        if notify {
+        if self.settings.notifications_enabled {
             let body = match due_at {
                 Some(due) => format!("{text} (due {due})"),
                 None => text,
             };
             send_notification("Task added", &body);
+        }
+    }
+
+    fn move_task(
+        &mut self,
+        id: u128,
+        target_status: TaskStatus,
+        before_id: Option<u128>,
+        now: NaiveDateTime,
+        silent_same_col: bool,
+    ) {
+        let Some(src_idx) = self.tasks.iter().position(|t| t.id == id) else {
+            return;
+        };
+        let mut task = self.tasks.remove(src_idx);
+        let old_status = task.effective_status();
+        let status_changed = old_status != target_status;
+
+        if status_changed {
+            task.set_status(target_status);
+        }
+
+        // Compute target insertion slot in `self.tasks`
+        let insert_idx = if let Some(bid) = before_id.filter(|&b| b != id) {
+            self.tasks
+                .iter()
+                .position(|t| t.id == bid)
+                .unwrap_or(self.tasks.len())
+        } else if !status_changed && silent_same_col {
+            // Dropped onto the same column without targeting a card -> restore original position
+            src_idx.min(self.tasks.len())
+        } else {
+            0
+        };
+
+        let mut toast_msg = None;
+        let mut spawned = None;
+        if status_changed {
+            if old_status != TaskStatus::Done && target_status == TaskStatus::Done {
+                if let Some((next_task, msg)) = spawn_recurrence_if_needed(&task, now) {
+                    spawned = Some(next_task);
+                    toast_msg = Some(msg);
+                }
+            }
+            if toast_msg.is_none() {
+                toast_msg = Some(format!("Moved to {}", target_status.label()));
+            }
+        }
+
+        self.tasks.insert(insert_idx.min(self.tasks.len()), task);
+        if let Some(next_t) = spawned {
+            self.tasks.insert(0, next_t);
+        }
+        self.persist_tasks();
+        if let Some(m) = toast_msg {
+            self.show_toast(m, None);
+        }
+    }
+
+    fn delete_task(&mut self, id: u128) {
+        if let Some(pos) = self.tasks.iter().position(|t| t.id == id) {
+            let removed = self.tasks.remove(pos);
+            if self.editing_id == Some(id) {
+                self.cancel_edit();
+            }
+            if self.dragging_task_id == Some(id) {
+                self.dragging_task_id = None;
+            }
+            self.persist_tasks();
+            self.show_toast("Task deleted", Some((pos, removed)));
+        }
+    }
+
+    fn clear_completed(&mut self) {
+        let editing_removed = self
+            .editing_id
+            .is_some_and(|eid| self.tasks.iter().any(|t| t.id == eid && t.completed));
+        let before = self.tasks.len();
+        self.tasks.retain(|t| !t.completed);
+        let removed_count = before - self.tasks.len();
+        if removed_count > 0 {
+            if editing_removed {
+                self.cancel_edit();
+            }
+            self.persist_tasks();
+            self.show_toast(
+                format!(
+                    "Cleared {removed_count} completed task{}",
+                    if removed_count == 1 { "" } else { "s" }
+                ),
+                None,
+            );
         }
     }
 }
@@ -361,7 +508,9 @@ impl Drop for TodoApp {
 
 impl eframe::App for TodoApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Hide window on first frame if started with --minimized
+        self.sync_from_background();
+
+        // Hide window on first frame when launched with --minimized
         if self.pending_hide_on_start {
             self.pending_hide_on_start = false;
             ctx.send_viewport_cmd(ViewportCommand::Visible(false));
@@ -369,14 +518,29 @@ impl eframe::App for TodoApp {
 
         // Handle close-to-tray gracefully
         if ctx.input(|i| i.viewport().close_requested()) {
-            let (close_to_tray, quit_requested) = {
-                let s = self.shared.lock().unwrap();
-                (s.settings.close_to_tray, s.quit_requested)
-            };
-            if close_to_tray && !quit_requested && self._tray_icon.is_some() {
+            let quit_requested = self
+                .shared
+                .lock()
+                .map(|s| s.quit_requested)
+                .unwrap_or(false);
+            if self.settings.close_to_tray && !quit_requested && self._tray_icon.is_some() {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(ViewportCommand::Visible(false));
             }
+        }
+
+        // Keyboard shortcuts: Ctrl+B toggles List/Board, Ctrl+K / Ctrl+F focuses Search
+        let (toggle_board, focus_search) = ctx.input(|i| {
+            (
+                i.modifiers.ctrl && i.key_pressed(Key::B),
+                i.modifiers.ctrl && (i.key_pressed(Key::K) || i.key_pressed(Key::F)),
+            )
+        });
+        if toggle_board {
+            self.set_view_mode(ctx, !self.settings.kanban_view);
+        }
+        if focus_search {
+            self.search_focus_requested = true;
         }
 
         // Expire toast banners
@@ -388,33 +552,38 @@ impl eframe::App for TodoApp {
             }
         }
 
-        let settings = self.settings();
-        let p = M3Palette::from_config(settings.dark_mode, settings.accent);
+        let p = self.palette;
         let now = Local::now().naive_local();
 
-        let (total, completed, active, overdue_count) = {
-            let state = self.shared.lock().unwrap();
-            let total = state.tasks.len();
-            let completed = state.tasks.iter().filter(|t| t.completed).count();
-            let active = total - completed;
-            let overdue = state
-                .tasks
-                .iter()
-                .filter(|t| is_task_overdue(t, now))
-                .count();
-            (total, completed, active, overdue)
-        };
+        // Single O(n) pass for header/footer counts
+        let mut total = 0usize;
+        let mut completed = 0usize;
+        let mut overdue_count = 0usize;
+        let mut has_categorized = self.category_filter.is_some();
+        for t in &self.tasks {
+            total += 1;
+            if t.completed {
+                completed += 1;
+            } else if is_task_overdue(t, now) {
+                overdue_count += 1;
+            }
+            if t.category != Category::None {
+                has_categorized = true;
+            }
+        }
+        let active = total - completed;
 
-        // Footer bar (plus Undo Delete toast when active!)
+        // Footer panel + floating Undo toast
         egui::TopBottomPanel::bottom("footer")
             .frame(
                 Frame::NONE
                     .fill(p.surface)
-                    .inner_margin(Margin::symmetric(22, 10)),
+                    .inner_margin(Margin::symmetric(22, 9)),
             )
             .show_separator_line(false)
             .show(ctx, |ui| {
                 if let Some(toast) = self.toast.clone() {
+                    let accent_fg = M3Palette::from_config(true, self.settings.accent).primary;
                     Frame::NONE
                         .fill(if p.dark {
                             p.surface_container_high
@@ -430,21 +599,22 @@ impl eframe::App for TodoApp {
                                 ui.label(semibold_text(&toast.message, 12.5, Color32::WHITE));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if let Some((idx, restored)) = toast.undo_task {
-                                        let undo_fg =
-                                            M3Palette::from_config(true, settings.accent).primary;
                                         let undo_btn = egui::Button::new(semibold_text(
                                             "Undo",
                                             12.5,
-                                            undo_fg,
+                                            accent_fg,
                                         ))
                                         .fill(Color32::from_rgba_unmultiplied(255, 255, 255, 28))
                                         .stroke(Stroke::NONE)
                                         .corner_radius(CornerRadius::same(10));
-                                        if ui.add(undo_btn).clicked() {
-                                            let mut state = self.shared.lock().unwrap();
-                                            let insert_at = idx.min(state.tasks.len());
-                                            state.tasks.insert(insert_at, restored);
-                                            save_tasks_to_disk(&state.save_path, &state.tasks);
+                                        if ui
+                                            .add(undo_btn)
+                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            let at = idx.min(self.tasks.len());
+                                            self.tasks.insert(at, restored);
+                                            self.persist_tasks();
                                             self.toast = None;
                                         }
                                     }
@@ -456,18 +626,18 @@ impl eframe::App for TodoApp {
 
                 ui.horizontal(|ui| {
                     let status = if overdue_count > 0 {
-                        format!("{overdue_count} overdue  ·  Close minimizes to tray")
-                    } else if settings.close_to_tray && self._tray_icon.is_some() {
-                        "Tray active  ·  Enter to add  ·  Esc to cancel".to_string()
+                        format!("{overdue_count} overdue  ·  Ctrl+B Board  ·  Ctrl+K Search")
+                    } else if self.settings.close_to_tray && self._tray_icon.is_some() {
+                        "Tray active  ·  Ctrl+B Board  ·  Ctrl+K Search".to_string()
                     } else {
-                        "Saved automatically  ·  Enter to add".to_string()
+                        "Saved safely  ·  Ctrl+B Board  ·  Ctrl+K Search".to_string()
                     };
                     let color = if overdue_count > 0 { p.error } else { p.muted };
-                    ui.label(RichText::new(status).size(11.5).color(color));
+                    ui.label(RichText::new(status).size(11.3).color(color));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(
                             RichText::new(now.format("%a, %b %e").to_string())
-                                .size(11.5)
+                                .size(11.3)
                                 .color(p.muted),
                         );
                     });
@@ -475,27 +645,23 @@ impl eframe::App for TodoApp {
             });
 
         egui::CentralPanel::default()
-            .frame(
-                Frame::NONE.fill(p.surface).inner_margin(Margin {
-                    left: 22,
-                    right: 22,
-                    top: 18,
-                    bottom: 4,
-                }),
-            )
+            .frame(Frame::NONE.fill(p.surface).inner_margin(Margin {
+                left: 22,
+                right: 22,
+                top: 16,
+                bottom: 4,
+            }))
             .show(ctx, |ui| {
-                // ------------------------------------------------------------
                 // Header
-                // ------------------------------------------------------------
                 ui.horizontal(|ui| {
                     let (logo_rect, _) =
-                        ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
+                        ui.allocate_exact_size(Vec2::splat(38.0), Sense::hover());
                     paint_brand_badge(ui.painter(), logo_rect, p.primary, p.on_primary);
 
                     ui.add_space(4.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
-                        ui.label(bold_text("Tasks", 24.0, p.on_surface));
+                        ui.label(bold_text("Tasks", 23.0, p.on_surface));
                         let subtitle = if total == 0 {
                             "Organize your day".to_string()
                         } else if active == 0 {
@@ -505,7 +671,7 @@ impl eframe::App for TodoApp {
                         };
                         ui.label(
                             RichText::new(subtitle)
-                                .size(12.5)
+                                .size(12.2)
                                 .color(p.on_surface_variant),
                         );
                     });
@@ -531,7 +697,7 @@ impl eframe::App for TodoApp {
 
                         if icon_button(
                             ui,
-                            if settings.dark_mode {
+                            if self.settings.dark_mode {
                                 Icon::Sun
                             } else {
                                 Icon::Moon
@@ -540,7 +706,7 @@ impl eframe::App for TodoApp {
                             p.on_surface_variant,
                             p.surface_container,
                             p.surface,
-                            if settings.dark_mode {
+                            if self.settings.dark_mode {
                                 "Switch to Light mode"
                             } else {
                                 "Switch to Dark mode"
@@ -548,11 +714,12 @@ impl eframe::App for TodoApp {
                         )
                         .clicked()
                         {
-                            self.update_settings(ctx, |s| s.dark_mode = !s.dark_mode);
+                            let next = !self.settings.dark_mode;
+                            self.update_settings(ctx, |s| s.dark_mode = next);
                         }
 
                         ui.add_space(4.0);
-                        // List | Board view toggle
+                        // List | Board segmented toggle
                         Frame::NONE
                             .fill(p.surface_container_low)
                             .corner_radius(CornerRadius::same(16))
@@ -560,86 +727,24 @@ impl eframe::App for TodoApp {
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 2.0;
-                                    let list_sel = !settings.kanban_view;
-                                    let board_sel = settings.kanban_view;
-
-                                    let board_btn = egui::Button::new(semibold_text(
-                                        "Board",
-                                        12.0,
-                                        if board_sel {
-                                            p.on_surface
-                                        } else {
-                                            p.on_surface_variant
-                                        },
-                                    ))
-                                    .fill(if board_sel {
-                                        p.surface_container_lowest
-                                    } else {
-                                        Color32::TRANSPARENT
-                                    })
-                                    .stroke(if board_sel {
-                                        Stroke::new(0.8_f32, p.outline_variant)
-                                    } else {
-                                        Stroke::NONE
-                                    })
-                                    .corner_radius(CornerRadius::same(13))
-                                    .min_size(Vec2::new(56.0, 26.0));
-                                    if ui
-                                        .add(board_btn)
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    if view_tab(ui, "Board", self.settings.kanban_view, &p)
+                                        .on_hover_text("Kanban Board (Ctrl+B)")
                                         .clicked()
-                                        && !board_sel
                                     {
-                                        self.update_settings(ctx, |s| s.kanban_view = true);
-                                        let cur_w = ctx.screen_rect().width();
-                                        if cur_w < 880.0 {
-                                            ctx.send_viewport_cmd(ViewportCommand::InnerSize(
-                                                Vec2::new(960.0, 740.0),
-                                            ));
-                                        }
+                                        self.set_view_mode(ctx, true);
                                     }
-
-                                    let list_btn = egui::Button::new(semibold_text(
-                                        "List",
-                                        12.0,
-                                        if list_sel {
-                                            p.on_surface
-                                        } else {
-                                            p.on_surface_variant
-                                        },
-                                    ))
-                                    .fill(if list_sel {
-                                        p.surface_container_lowest
-                                    } else {
-                                        Color32::TRANSPARENT
-                                    })
-                                    .stroke(if list_sel {
-                                        Stroke::new(0.8_f32, p.outline_variant)
-                                    } else {
-                                        Stroke::NONE
-                                    })
-                                    .corner_radius(CornerRadius::same(13))
-                                    .min_size(Vec2::new(48.0, 26.0));
-                                    if ui
-                                        .add(list_btn)
-                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    if view_tab(ui, "List", !self.settings.kanban_view, &p)
+                                        .on_hover_text("List View (Ctrl+B)")
                                         .clicked()
-                                        && !list_sel
                                     {
-                                        self.update_settings(ctx, |s| s.kanban_view = false);
-                                        let cur_w = ctx.screen_rect().width();
-                                        if cur_w > 720.0 {
-                                            ctx.send_viewport_cmd(ViewportCommand::InnerSize(
-                                                Vec2::new(540.0, 720.0),
-                                            ));
-                                        }
+                                        self.set_view_mode(ctx, false);
                                     }
                                 });
                             });
                     });
                 });
 
-                // Progress bar
+                // Thin completion progress bar
                 ui.add_space(10.0);
                 let progress = if total == 0 {
                     0.0_f32
@@ -652,49 +757,39 @@ impl eframe::App for TodoApp {
                     .rect_filled(bar_rect, CornerRadius::same(3), p.surface_container);
                 if progress > 0.0 {
                     let fill_w = (bar_rect.width() * progress).max(6.0);
-                    let fill_rect = Rect::from_min_size(
-                        bar_rect.min,
-                        Vec2::new(fill_w, bar_rect.height()),
-                    );
                     ui.painter().rect_filled(
-                        fill_rect,
+                        Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, bar_rect.height())),
                         CornerRadius::same(3),
                         if active == 0 { p.success } else { p.primary },
                     );
                 }
 
-                ui.add_space(14.0);
+                ui.add_space(12.0);
 
-                // ------------------------------------------------------------
-                // Settings Panel (Collapsible inline card)
-                // ------------------------------------------------------------
+                // Settings panel
                 if self.show_settings {
-                    self.render_settings_card(ui, ctx, &settings, &p);
-                    ui.add_space(12.0);
+                    self.render_settings_card(ui, ctx, &p);
+                    ui.add_space(10.0);
                 }
 
-                // ------------------------------------------------------------
-                // Elevated Composer Card
-                // ------------------------------------------------------------
-                self.render_composer_card(ui, now, &p);
+                // Composer (full in List view, compact single-bar in Board view!)
+                self.render_composer_card(ui, now, self.settings.kanban_view, &p);
 
                 if let Some(ref err) = self.input_error {
                     ui.add_space(8.0);
                     Frame::NONE
                         .fill(p.error_container)
                         .corner_radius(CornerRadius::same(12))
-                        .inner_margin(Margin::symmetric(12, 8))
+                        .inner_margin(Margin::symmetric(12, 7))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.label(semibold_text(err, 12.0, p.on_error_container));
                         });
                 }
 
-                ui.add_space(14.0);
+                ui.add_space(12.0);
 
-                // ------------------------------------------------------------
-                // Search + Sort Row
-                // ------------------------------------------------------------
+                // Search + Sort row
                 ui.horizontal(|ui| {
                     let sort_w = 112.0_f32;
                     let search_w = (ui.available_width() - sort_w - 8.0).max(120.0);
@@ -721,13 +816,20 @@ impl eframe::App for TodoApp {
                                 } else {
                                     24.0
                                 };
-                                ui.add(
+                                let search_resp = ui.add(
                                     egui::TextEdit::singleline(&mut self.search_query)
-                                        .hint_text(RichText::new("Search tasks...").color(p.muted))
+                                        .hint_text(
+                                            RichText::new("Search tasks... (Ctrl+K)")
+                                                .color(p.muted),
+                                        )
                                         .font(FontId::new(13.0, FontFamily::Proportional))
                                         .desired_width((ui.available_width() - clear_space).max(60.0))
                                         .frame(false),
                                 );
+                                if self.search_focus_requested {
+                                    self.search_focus_requested = false;
+                                    search_resp.request_focus();
+                                }
                                 if !self.search_query.is_empty()
                                     && icon_button(
                                         ui,
@@ -760,12 +862,9 @@ impl eframe::App for TodoApp {
                         });
                 });
 
-                ui.add_space(10.0);
-
-                // ------------------------------------------------------------
-                // Segmented Filter Bar + Category Pills + Clear Done (List view)
-                // ------------------------------------------------------------
-                if !settings.kanban_view {
+                // List-view segmented filters
+                if !self.settings.kanban_view {
+                    ui.add_space(9.0);
                     ui.horizontal(|ui| {
                         Frame::NONE
                             .fill(p.surface_container_low)
@@ -809,31 +908,21 @@ impl eframe::App for TodoApp {
                                 .stroke(Stroke::NONE)
                                 .corner_radius(CornerRadius::same(12))
                                 .min_size(Vec2::new(0.0, 26.0));
-                                if ui.add(clear_done).clicked() {
-                                    let mut state = self.shared.lock().unwrap();
-                                    let editing_removed = self.editing_id.is_some_and(|eid| {
-                                        state.tasks.iter().any(|t| t.id == eid && t.completed)
-                                    });
-                                    state.tasks.retain(|t| !t.completed);
-                                    save_tasks_to_disk(&state.save_path, &state.tasks);
-                                    if editing_removed {
-                                        self.editing_id = None;
-                                        self.input_error = None;
-                                    }
+                                if ui
+                                    .add(clear_done)
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    self.clear_completed();
                                 }
                             });
                         }
                     });
                 }
 
-                // Category filter chips (only shown when at least one task uses a category or filter active)
-                let has_categorized = {
-                    let s = self.shared.lock().unwrap();
-                    s.tasks.iter().any(|t| t.category != Category::None)
-                        || self.category_filter.is_some()
-                };
+                // Category filter chips
                 if has_categorized {
-                    ui.add_space(8.0);
+                    ui.add_space(7.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 5.0;
                         let all_selected = self.category_filter.is_none();
@@ -886,36 +975,29 @@ impl eframe::App for TodoApp {
 
                 ui.add_space(10.0);
 
-                // ------------------------------------------------------------
-                // Scrollable Task Card List OR Kanban Board
-                // ------------------------------------------------------------
-                if settings.kanban_view {
-                    self.render_kanban_board(ui, ctx, now, &p);
+                // Main Content: Kanban Board or Task List
+                let query_lower = self.search_query.trim().to_lowercase();
+                if self.settings.kanban_view {
+                    self.render_kanban_board(ui, ctx, now, &query_lower, &p);
                 } else {
-                    self.render_task_list(ui, now, total, &p);
+                    self.render_task_list(ui, now, total, &query_lower, &p);
                 }
             });
     }
 }
 
 // ============================================================================
-// UI Sections
+// Settings & Composer Sections
 // ============================================================================
 
 impl TodoApp {
-    fn render_settings_card(
-        &mut self,
-        ui: &mut egui::Ui,
-        ctx: &egui::Context,
-        settings: &UiSettings,
-        p: &M3Palette,
-    ) {
+    fn render_settings_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: &M3Palette) {
         Frame::NONE
             .fill(p.surface_container_lowest)
             .corner_radius(CornerRadius::same(18))
             .stroke(Stroke::new(1.0_f32, p.outline_variant))
             .shadow(p.card_shadow(false))
-            .inner_margin(Margin::symmetric(16, 14))
+            .inner_margin(Margin::symmetric(16, 12))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
@@ -938,13 +1020,16 @@ impl TodoApp {
                 });
 
                 ui.add_space(8.0);
-                // Accent color swatches
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Accent color").size(12.5).color(p.on_surface_variant));
+                    ui.label(
+                        RichText::new("Accent color")
+                            .size(12.5)
+                            .color(p.on_surface_variant),
+                    );
                     ui.add_space(6.0);
                     for accent in AccentColor::ALL {
                         let color = M3Palette::accent_swatch(accent);
-                        let selected = settings.accent == accent;
+                        let selected = self.settings.accent == accent;
                         let (rect, resp) =
                             ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
                         if selected {
@@ -957,7 +1042,7 @@ impl TodoApp {
                         ui.painter()
                             .circle_filled(rect.center(), if selected { 8.2 } else { 9.5 }, color);
                         if resp
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_cursor(CursorIcon::PointingHand)
                             .on_hover_text(accent.label())
                             .clicked()
                         {
@@ -967,14 +1052,14 @@ impl TodoApp {
                 });
 
                 ui.add_space(6.0);
-                // Toggles
                 ui.horizontal_wrapped(|ui| {
                     let mut startup = self.autostart_enabled;
                     if ui.checkbox(&mut startup, "Launch at startup").changed() {
-                        self.sync_autostart(startup, settings.start_minimized);
+                        let start_min = self.settings.start_minimized;
+                        self.sync_autostart(startup, start_min);
                     }
 
-                    let mut start_min = settings.start_minimized;
+                    let mut start_min = self.settings.start_minimized;
                     if ui
                         .checkbox(&mut start_min, "Start minimized to tray")
                         .changed()
@@ -985,12 +1070,12 @@ impl TodoApp {
                         }
                     }
 
-                    let mut close_tray = settings.close_to_tray;
+                    let mut close_tray = self.settings.close_to_tray;
                     if ui.checkbox(&mut close_tray, "Close to tray").changed() {
                         self.update_settings(ctx, |s| s.close_to_tray = close_tray);
                     }
 
-                    let mut notif = settings.notifications_enabled;
+                    let mut notif = self.settings.notifications_enabled;
                     if ui.checkbox(&mut notif, "Notifications").changed() {
                         self.update_settings(ctx, |s| s.notifications_enabled = notif);
                     }
@@ -999,8 +1084,7 @@ impl TodoApp {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if assist_chip(ui, "Export JSON backup", p).clicked() {
-                        let tasks = self.shared.lock().unwrap().tasks.clone();
-                        match export_backup(&tasks) {
+                        match export_backup(&self.tasks) {
                             Ok(path) => {
                                 let name = path
                                     .file_name()
@@ -1014,7 +1098,7 @@ impl TodoApp {
                         }
                     }
                     ui.label(
-                        RichText::new("v0.3.0  ·  Saved in Documents")
+                        RichText::new("v0.3.1  ·  Atomic JSON saves")
                             .size(11.5)
                             .color(p.muted),
                     );
@@ -1022,27 +1106,36 @@ impl TodoApp {
             });
     }
 
-    fn render_composer_card(&mut self, ui: &mut egui::Ui, now: NaiveDateTime, p: &M3Palette) {
+    fn render_composer_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        now: NaiveDateTime,
+        compact: bool,
+        p: &M3Palette,
+    ) {
+        let show_details = !compact || self.composer_expanded_board;
+
         Frame::NONE
             .fill(p.surface_container_lowest)
-            .corner_radius(CornerRadius::same(20))
+            .corner_radius(CornerRadius::same(18))
             .stroke(Stroke::new(1.0_f32, p.outline_variant))
             .shadow(p.card_shadow(false))
-            .inner_margin(Margin::symmetric(16, 13))
+            .inner_margin(Margin::symmetric(14, if show_details { 12 } else { 9 }))
             .show(ui, |ui| {
                 let inner_w = ui.available_width();
-                let btn_w = 80.0_f32;
-                let input_w = (inner_w - btn_w - 10.0).max(120.0);
+                let btn_w = 78.0_f32;
+                let opt_w = if compact { 70.0_f32 } else { 0.0_f32 };
+                let input_w = (inner_w - btn_w - opt_w - if compact { 18.0 } else { 10.0 }).max(120.0);
 
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     let mut enter_pressed = false;
                     let mut task_edit_id = None;
 
                     Frame::NONE
                         .fill(p.surface_container_low)
-                        .corner_radius(CornerRadius::same(14))
-                        .inner_margin(Margin::symmetric(12, 8))
+                        .corner_radius(CornerRadius::same(13))
+                        .inner_margin(Margin::symmetric(12, 7))
                         .show(ui, |ui| {
                             ui.set_width((input_w - 24.0).max(80.0));
                             let resp = ui.add(
@@ -1050,17 +1143,44 @@ impl TodoApp {
                                     .hint_text(
                                         RichText::new("What needs to get done?").color(p.muted),
                                     )
-                                    .font(FontId::new(14.5, FontFamily::Proportional))
+                                    .font(FontId::new(14.0, FontFamily::Proportional))
                                     .desired_width(ui.available_width())
                                     .frame(false),
                             );
                             task_edit_id = Some(resp.id);
-                            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                                 enter_pressed = true;
                             }
                         });
 
-                    if primary_pill_button(ui, "+  Add", btn_w, 36.0, p).clicked() || enter_pressed
+                    if compact {
+                        let lbl = if self.composer_expanded_board {
+                            "Less"
+                        } else {
+                            "Options"
+                        };
+                        if tiny_chip(
+                            ui,
+                            lbl,
+                            if self.composer_expanded_board {
+                                p.primary_container
+                            } else {
+                                p.surface_container_low
+                            },
+                            if self.composer_expanded_board {
+                                p.on_primary_container
+                            } else {
+                                p.on_surface_variant
+                            },
+                            Stroke::NONE,
+                        )
+                        .clicked()
+                        {
+                            self.composer_expanded_board = !self.composer_expanded_board;
+                        }
+                    }
+
+                    if primary_pill_button(ui, "+  Add", btn_w, 34.0, p).clicked() || enter_pressed
                     {
                         self.add_task();
                         if let Some(id) = task_edit_id {
@@ -1069,7 +1189,10 @@ impl TodoApp {
                     }
                 });
 
-                // Optional notes input
+                if !show_details {
+                    return;
+                }
+
                 if self.show_composer_notes {
                     ui.add_space(6.0);
                     Frame::NONE
@@ -1088,15 +1211,13 @@ impl TodoApp {
                         });
                 }
 
-                // Divider
-                ui.add_space(9.0);
+                ui.add_space(8.0);
                 let (div_rect, _) =
                     ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
                 ui.painter()
                     .rect_filled(div_rect, CornerRadius::ZERO, p.divider);
                 ui.add_space(7.0);
 
-                // Row 2: Due date input + Calendar toggle + Quick presets
                 ui.horizontal(|ui| {
                     let (clock_rect, _) =
                         ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
@@ -1110,7 +1231,7 @@ impl TodoApp {
                             .margin(Margin::symmetric(2, 3))
                             .frame(false),
                     );
-                    if due_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    if due_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                         self.add_task();
                     }
 
@@ -1171,7 +1292,6 @@ impl TodoApp {
                     });
                 });
 
-                // Optional mini visual calendar + time picker
                 if self.picker.open {
                     ui.add_space(8.0);
                     if let Some(chosen) = render_date_picker(ui, &mut self.picker, p) {
@@ -1181,7 +1301,6 @@ impl TodoApp {
                     }
                 }
 
-                // Row 3: Priority + Category + Repeat + Note toggle
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
@@ -1259,80 +1378,117 @@ impl TodoApp {
                 });
             });
     }
+}
+
+// ============================================================================
+// Kanban Board (Drag-and-Drop Reorder + Grip Handle + WIP + Snooze)
+// ============================================================================
+
+impl TodoApp {
+    fn sorted_indices(&self, indices: &mut [usize]) {
+        match self.sort_order {
+            SortOrder::Manual => {}
+            SortOrder::DueSoon => {
+                indices.sort_by(|&a, &b| {
+                    let ta = &self.tasks[a];
+                    let tb = &self.tasks[b];
+                    ta.completed.cmp(&tb.completed).then_with(|| {
+                        match (&ta.due_at, &tb.due_at) {
+                            (Some(da), Some(db)) => da.cmp(db),
+                            (Some(_), None) => std::cmp::Ordering::Less,
+                            (None, Some(_)) => std::cmp::Ordering::Greater,
+                            (None, None) => tb.id.cmp(&ta.id),
+                        }
+                    })
+                });
+            }
+            SortOrder::PriorityHigh => {
+                indices.sort_by(|&a, &b| {
+                    let ta = &self.tasks[a];
+                    let tb = &self.tasks[b];
+                    ta.completed
+                        .cmp(&tb.completed)
+                        .then_with(|| tb.priority.cmp(&ta.priority))
+                        .then_with(|| tb.id.cmp(&ta.id))
+                });
+            }
+            SortOrder::Newest => {
+                indices.sort_by(|&a, &b| self.tasks[b].id.cmp(&self.tasks[a].id));
+            }
+        }
+    }
+
+    fn matches_search_and_cat(task: &Task, cat_filter: Option<Category>, query: &str) -> bool {
+        let cat_ok = match cat_filter {
+            Some(cat) => task.category == cat,
+            None => true,
+        };
+        if !cat_ok {
+            return false;
+        }
+        query.is_empty()
+            || task.text.to_lowercase().contains(query)
+            || task.notes.to_lowercase().contains(query)
+            || task.category.label().to_lowercase().contains(query)
+    }
 
     fn render_kanban_board(
         &mut self,
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         now: NaiveDateTime,
+        query: &str,
         p: &M3Palette,
     ) {
-        let mut tasks_snapshot = self.shared.lock().unwrap().tasks.clone();
-        let query = self.search_query.trim().to_lowercase();
-
-        let cat_filter = self.category_filter;
-        let matches_filters = |t: &Task| -> bool {
-            let cat_ok = match cat_filter {
-                Some(cat) => t.category == cat,
-                None => true,
-            };
-            let q_ok = query.is_empty()
-                || t.text.to_lowercase().contains(&query)
-                || t.notes.to_lowercase().contains(&query)
-                || t.category.label().to_lowercase().contains(&query);
-            cat_ok && q_ok
-        };
-
         let gap = 12.0_f32;
         let total_w = ui.available_width();
         let total_h = ui.available_height().max(260.0);
-        let col_w = ((total_w - gap * 2.0) / 3.0).max(160.0);
+        let col_w = ((total_w - gap * 2.0) / 3.0).max(170.0);
 
         let pointer_pos = ctx.pointer_interact_pos();
         let pointer_released = ctx.input(|i| i.pointer.any_released());
+        let is_dragging = self.dragging_task_id.is_some();
 
-        let mut col_rects: [Rect; 3] = [Rect::NOTHING; 3];
-        let mut changed = false;
-        let mut move_action: Option<(u128, TaskStatus)> = None;
-        let mut delete_id: Option<u128> = None;
-        let mut quick_add_commit: Option<(TaskStatus, String)> = None;
+        if is_dragging {
+            ctx.set_cursor_icon(CursorIcon::Grabbing);
+        }
+
+        // Pre-partition matching indices per column in a single O(n) pass
+        let mut columns: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        for (i, t) in self.tasks.iter().enumerate() {
+            if Self::matches_search_and_cat(t, self.category_filter, query) {
+                let c = match t.effective_status() {
+                    TaskStatus::Todo => 0,
+                    TaskStatus::InProgress => 1,
+                    TaskStatus::Done => 2,
+                };
+                columns[c].push(i);
+            }
+        }
+        for col in &mut columns {
+            self.sorted_indices(col);
+        }
+
+        let mut col_rects = [Rect::NOTHING; 3];
+        let mut drop_target: Option<(TaskStatus, Option<u128>)> = None;
+
+        // Deferred mutations so we never fight borrow checker
+        let mut move_req: Option<(u128, TaskStatus, Option<u128>, bool)> = None;
+        let mut snooze_req: Option<(u128, i64)> = None;
+        let mut edit_req: Option<u128> = None;
+        let mut delete_req: Option<u128> = None;
+        let mut clear_done_req = false;
+        let mut quick_add_req: Option<(TaskStatus, String)> = None;
+        let mut commit_edit_req = false;
+        let mut cancel_edit_req = false;
+        let mut edit_check_toggle: Option<(u128, bool)> = None;
 
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
 
             for (col_idx, status) in TaskStatus::ALL.iter().copied().enumerate() {
-                let mut col_indices: Vec<usize> = tasks_snapshot
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, t)| t.effective_status() == status && matches_filters(t))
-                    .map(|(i, _)| i)
-                    .collect();
-
-                match self.sort_order {
-                    SortOrder::Manual => {}
-                    SortOrder::DueSoon => {
-                        col_indices.sort_by(|&a, &b| {
-                            match (&tasks_snapshot[a].due_at, &tasks_snapshot[b].due_at) {
-                                (Some(da), Some(db)) => da.cmp(db),
-                                (Some(_), None) => std::cmp::Ordering::Less,
-                                (None, Some(_)) => std::cmp::Ordering::Greater,
-                                (None, None) => tasks_snapshot[b].id.cmp(&tasks_snapshot[a].id),
-                            }
-                        });
-                    }
-                    SortOrder::PriorityHigh => {
-                        col_indices.sort_by(|&a, &b| {
-                            tasks_snapshot[b]
-                                .priority
-                                .cmp(&tasks_snapshot[a].priority)
-                                .then_with(|| tasks_snapshot[b].id.cmp(&tasks_snapshot[a].id))
-                        });
-                    }
-                    SortOrder::Newest => {
-                        col_indices
-                            .sort_by(|&a, &b| tasks_snapshot[b].id.cmp(&tasks_snapshot[a].id));
-                    }
-                }
+                let col_indices = &columns[col_idx];
+                let count = col_indices.len();
 
                 let dot_color = match status {
                     TaskStatus::Todo => p.primary,
@@ -1340,18 +1496,17 @@ impl TodoApp {
                     TaskStatus::Done => p.success,
                 };
 
-                // Highlight drop column when dragging over it
                 let prev_col_id = ui.make_persistent_id(("kanban_col_rect", col_idx));
                 let prev_rect: Option<Rect> = ui.data(|d| d.get_temp(prev_col_id));
-                let is_drop_target = self.dragging_task_id.is_some()
+                let hovered_col = is_dragging
                     && pointer_pos.is_some_and(|pos| prev_rect.is_some_and(|r| r.contains(pos)));
 
-                let col_fill = if is_drop_target {
-                    p.primary_container.linear_multiply(0.95)
+                let col_fill = if hovered_col {
+                    p.surface_container
                 } else {
                     p.surface_container_low
                 };
-                let col_border = if is_drop_target {
+                let col_border = if hovered_col {
                     Stroke::new(2.0_f32, p.primary)
                 } else {
                     Stroke::new(1.0_f32, p.outline_variant)
@@ -1363,7 +1518,7 @@ impl TodoApp {
                     .stroke(col_border)
                     .inner_margin(Margin::symmetric(10, 10))
                     .show(ui, |ui| {
-                        ui.set_width((col_w - 20.0).max(140.0));
+                        ui.set_width((col_w - 20.0).max(150.0));
                         ui.set_min_height((total_h - 24.0).max(200.0));
 
                         // Column Header
@@ -1374,35 +1529,58 @@ impl TodoApp {
                             ui.label(semibold_text(status.label(), 13.5, p.on_surface));
                             pill_badge(
                                 ui,
-                                &col_indices.len().to_string(),
+                                &count.to_string(),
                                 p.surface_container_lowest,
                                 p.on_surface_variant,
                             );
 
-                            if status != TaskStatus::Done {
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if tiny_chip(
-                                        ui,
-                                        "+",
-                                        p.surface_container_lowest,
-                                        p.primary,
-                                        Stroke::new(1.0_f32, p.outline_variant),
-                                    )
-                                    .on_hover_text("Quick-add to this column")
-                                    .clicked()
-                                    {
-                                        if self.kanban_quick_add_col == Some(status) {
-                                            self.kanban_quick_add_col = None;
-                                        } else {
-                                            self.kanban_quick_add_col = Some(status);
-                                            self.kanban_quick_add_text.clear();
-                                        }
-                                    }
-                                });
+                            // WIP limit warning badge on In Progress
+                            if status == TaskStatus::InProgress && count >= IN_PROGRESS_WIP_LIMIT {
+                                pill_badge(
+                                    ui,
+                                    "WIP",
+                                    p.warning_container,
+                                    p.on_warning_container,
+                                );
                             }
+
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if status == TaskStatus::Done {
+                                    if count > 0
+                                        && tiny_chip(
+                                            ui,
+                                            "Clear",
+                                            Color32::TRANSPARENT,
+                                            p.error,
+                                            Stroke::NONE,
+                                        )
+                                        .on_hover_text("Clear all completed tasks")
+                                        .clicked()
+                                    {
+                                        clear_done_req = true;
+                                    }
+                                } else if tiny_chip(
+                                    ui,
+                                    "+",
+                                    p.surface_container_lowest,
+                                    p.primary,
+                                    Stroke::new(1.0_f32, p.outline_variant),
+                                )
+                                .on_hover_text("Quick-add to this column")
+                                .clicked()
+                                {
+                                    if self.kanban_quick_add_col == Some(status) {
+                                        self.kanban_quick_add_col = None;
+                                    } else {
+                                        self.kanban_quick_add_col = Some(status);
+                                        self.kanban_quick_add_text.clear();
+                                        self.kanban_quick_add_needs_focus = true;
+                                    }
+                                }
+                            });
                         });
 
-                        // Quick-add input inside column
+                        // Quick-add input inside column (focuses once on open)
                         if self.kanban_quick_add_col == Some(status) {
                             ui.add_space(6.0);
                             Frame::NONE
@@ -1414,26 +1592,27 @@ impl TodoApp {
                                     let resp = ui.add(
                                         egui::TextEdit::singleline(&mut self.kanban_quick_add_text)
                                             .hint_text(
-                                                RichText::new("New task title...").color(p.muted),
+                                                RichText::new("Task title... (Enter)")
+                                                    .color(p.muted),
                                             )
                                             .font(FontId::new(12.5, FontFamily::Proportional))
                                             .desired_width(ui.available_width())
                                             .frame(false),
                                     );
-                                    if !resp.has_focus()
-                                        && self.kanban_quick_add_text.is_empty()
-                                    {
+                                    if self.kanban_quick_add_needs_focus {
+                                        self.kanban_quick_add_needs_focus = false;
                                         resp.request_focus();
                                     }
-                                    if resp.lost_focus()
-                                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                    if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
                                     {
                                         let trimmed = self.kanban_quick_add_text.trim().to_string();
                                         if !trimmed.is_empty() {
-                                            quick_add_commit = Some((status, trimmed));
+                                            quick_add_req = Some((status, trimmed));
+                                        } else {
+                                            self.kanban_quick_add_col = None;
                                         }
                                     }
-                                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                    if ui.input(|i| i.key_pressed(Key::Escape)) {
                                         self.kanban_quick_add_col = None;
                                         self.kanban_quick_add_text.clear();
                                     }
@@ -1442,29 +1621,44 @@ impl TodoApp {
 
                         ui.add_space(8.0);
 
-                        // Scrollable cards inside this column
+                        // Scrollable cards in column
                         egui::ScrollArea::vertical()
                             .id_salt(("kanban_scroll", col_idx))
                             .max_height((total_h - 80.0).max(160.0))
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
+                                let clip = ui.clip_rect();
+                                let mut chosen_before: Option<u128> = None;
+                                let mut indicator_y: Option<f32> = None;
+
                                 if col_indices.is_empty() {
                                     Frame::NONE
-                                        .fill(Color32::TRANSPARENT)
+                                        .fill(if hovered_col {
+                                            p.primary_container
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        })
                                         .corner_radius(CornerRadius::same(12))
-                                        .stroke(Stroke::new(1.0_f32, p.outline_variant))
-                                        .inner_margin(Margin::symmetric(12, 22))
+                                        .stroke(Stroke::new(
+                                            if hovered_col { 1.5_f32 } else { 1.0_f32 },
+                                            if hovered_col {
+                                                p.primary
+                                            } else {
+                                                p.outline_variant
+                                            },
+                                        ))
+                                        .inner_margin(Margin::symmetric(12, 24))
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());
                                             ui.vertical_centered(|ui| {
                                                 ui.label(
-                                                    RichText::new(if is_drop_target {
+                                                    RichText::new(if hovered_col {
                                                         "Drop here"
                                                     } else {
                                                         "No tasks"
                                                     })
                                                     .size(12.0)
-                                                    .color(if is_drop_target {
+                                                    .color(if hovered_col {
                                                         p.primary
                                                     } else {
                                                         p.muted
@@ -1474,8 +1668,8 @@ impl TodoApp {
                                         });
                                 }
 
-                                for idx in col_indices {
-                                    let task = &mut tasks_snapshot[idx];
+                                for &idx in col_indices {
+                                    let task = &self.tasks[idx];
                                     let id = task.id;
                                     let is_overdue = is_task_overdue(task, now);
                                     let is_editing = self.editing_id == Some(id);
@@ -1485,6 +1679,8 @@ impl TodoApp {
                                         Stroke::new(1.6_f32, p.primary)
                                     } else if is_overdue {
                                         Stroke::new(1.2_f32, p.error)
+                                    } else if is_being_dragged {
+                                        Stroke::new(1.4_f32, p.primary)
                                     } else {
                                         Stroke::new(1.0_f32, p.outline_variant)
                                     };
@@ -1499,51 +1695,122 @@ impl TodoApp {
                                         .fill(card_fill)
                                         .corner_radius(CornerRadius::same(14))
                                         .stroke(card_border)
-                                        .shadow(if is_being_dragged || status == TaskStatus::Done {
-                                            Shadow::NONE
-                                        } else {
-                                            p.card_shadow(false)
-                                        })
-                                        .inner_margin(Margin::symmetric(11, 10))
+                                        .shadow(
+                                            if is_being_dragged || status == TaskStatus::Done {
+                                                Shadow::NONE
+                                            } else {
+                                                p.card_shadow(false)
+                                            },
+                                        )
+                                        .inner_margin(Margin::symmetric(10, 9))
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());
 
                                             if is_editing {
-                                                self.render_edit_card(ui, task, p, &mut changed);
-                                            } else {
-                                                // Title (draggable handle)
-                                                let title_rich = if status == TaskStatus::Done {
-                                                    RichText::new(&task.text)
-                                                        .size(13.2)
-                                                        .strikethrough()
-                                                        .color(p.muted)
-                                                } else {
-                                                    RichText::new(&task.text)
-                                                        .size(13.2)
-                                                        .color(p.on_surface)
-                                                };
-                                                let title_resp = ui.add(
-                                                    egui::Label::new(title_rich)
-                                                        .wrap()
-                                                        .sense(Sense::drag()),
-                                                );
-                                                if title_resp.drag_started() {
-                                                    self.dragging_task_id = Some(id);
+                                                let mut checked_val = task.completed;
+                                                let (save, cancel, toggled) =
+                                                    render_edit_card_body(
+                                                        ui,
+                                                        id,
+                                                        &mut checked_val,
+                                                        &mut self.editing_text,
+                                                        &mut self.editing_notes,
+                                                        &mut self.editing_due,
+                                                        &mut self.editing_status,
+                                                        &mut self.editing_priority,
+                                                        &mut self.editing_category,
+                                                        &mut self.editing_recurrence,
+                                                        self.editing_error.as_deref(),
+                                                        p,
+                                                    );
+                                                if toggled {
+                                                    edit_check_toggle = Some((id, checked_val));
                                                 }
+                                                if save {
+                                                    commit_edit_req = true;
+                                                }
+                                                if cancel {
+                                                    cancel_edit_req = true;
+                                                }
+                                            } else {
+                                                // Top row: dedicated drag grip + title
+                                                ui.horizontal_top(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                    let (grip_rect, grip_resp) =
+                                                        ui.allocate_exact_size(
+                                                            Vec2::new(12.0, 18.0),
+                                                            Sense::drag(),
+                                                        );
+                                                    paint_grip_dots(
+                                                        ui.painter(),
+                                                        grip_rect,
+                                                        if grip_resp.hovered() || is_being_dragged {
+                                                            p.primary
+                                                        } else {
+                                                            p.outline
+                                                        },
+                                                    );
+                                                    if grip_resp.drag_started() {
+                                                        self.dragging_task_id = Some(id);
+                                                    }
+                                                    let grip_resp = grip_resp
+                                                        .on_hover_cursor(if is_dragging {
+                                                            CursorIcon::Grabbing
+                                                        } else {
+                                                            CursorIcon::Grab
+                                                        })
+                                                        .on_hover_text("Drag to move");
+                                                    let _ = grip_resp;
+
+                                                    let title_w = ui.available_width();
+                                                    let title_rich = if status == TaskStatus::Done {
+                                                        RichText::new(&task.text)
+                                                            .size(13.2)
+                                                            .strikethrough()
+                                                            .color(p.muted)
+                                                    } else {
+                                                        RichText::new(&task.text)
+                                                            .size(13.2)
+                                                            .color(p.on_surface)
+                                                    };
+                                                    ui.allocate_ui(
+                                                        Vec2::new(title_w, 0.0),
+                                                        |ui| {
+                                                            let title_resp = ui.add(
+                                                                egui::Label::new(title_rich)
+                                                                    .wrap()
+                                                                    .sense(Sense::drag()),
+                                                            );
+                                                            if title_resp.drag_started() {
+                                                                self.dragging_task_id = Some(id);
+                                                            }
+                                                            title_resp.on_hover_cursor(
+                                                                if is_dragging {
+                                                                    CursorIcon::Grabbing
+                                                                } else {
+                                                                    CursorIcon::Grab
+                                                                },
+                                                            );
+                                                        },
+                                                    );
+                                                });
 
                                                 if !task.notes.is_empty() {
                                                     ui.add_space(2.0);
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(&task.notes)
-                                                                .size(11.3)
-                                                                .color(p.on_surface_variant),
-                                                        )
-                                                        .wrap(),
-                                                    );
+                                                    ui.horizontal(|ui| {
+                                                        ui.add_space(18.0);
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(&task.notes)
+                                                                    .size(11.3)
+                                                                    .color(p.on_surface_variant),
+                                                            )
+                                                            .wrap(),
+                                                        );
+                                                    });
                                                 }
 
-                                                // Compact badges
+                                                // Badges + Snooze row
                                                 let has_badges = task.due_at.is_some()
                                                     || (status != TaskStatus::Done
                                                         && task.priority == Priority::High)
@@ -1568,7 +1835,9 @@ impl TodoApp {
                                                                     (
                                                                         p.error_container,
                                                                         p.on_error_container,
-                                                                        format!("Overdue · {friendly}"),
+                                                                        format!(
+                                                                            "Overdue · {friendly}"
+                                                                        ),
                                                                     )
                                                                 } else {
                                                                     (
@@ -1607,45 +1876,75 @@ impl TodoApp {
                                                                 p.on_surface_variant,
                                                             );
                                                         }
+                                                        if is_overdue {
+                                                            if tiny_chip(
+                                                                ui,
+                                                                "+15m",
+                                                                p.surface_container_low,
+                                                                p.on_surface,
+                                                                Stroke::new(
+                                                                    1.0_f32,
+                                                                    p.outline_variant,
+                                                                ),
+                                                            )
+                                                            .on_hover_text("Snooze 15 minutes")
+                                                            .clicked()
+                                                            {
+                                                                snooze_req = Some((id, 15));
+                                                            }
+                                                            if tiny_chip(
+                                                                ui,
+                                                                "+1h",
+                                                                p.surface_container_low,
+                                                                p.on_surface,
+                                                                Stroke::new(
+                                                                    1.0_f32,
+                                                                    p.outline_variant,
+                                                                ),
+                                                            )
+                                                            .on_hover_text("Snooze 1 hour")
+                                                            .clicked()
+                                                            {
+                                                                snooze_req = Some((id, 60));
+                                                            }
+                                                        }
                                                     });
                                                 }
 
-                                                // Footer action row: Move arrows + Edit / Delete
+                                                // Footer actions: Vector arrow move + Edit / Delete
                                                 ui.add_space(6.0);
                                                 ui.horizontal(|ui| {
-                                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                                    ui.spacing_mut().item_spacing.x = 3.0;
                                                     if let Some(prev_s) = status.prev() {
-                                                        if tiny_chip(
+                                                        if icon_button(
                                                             ui,
-                                                            "<-",
-                                                            p.surface_container_low,
+                                                            Icon::ArrowLeft,
+                                                            24.0,
                                                             p.on_surface_variant,
-                                                            Stroke::NONE,
+                                                            p.surface_container,
+                                                            card_fill,
+                                                            &format!("Move to {}", prev_s.label()),
                                                         )
-                                                        .on_hover_text(format!(
-                                                            "Move to {}",
-                                                            prev_s.label()
-                                                        ))
                                                         .clicked()
                                                         {
-                                                            move_action = Some((id, prev_s));
+                                                            move_req =
+                                                                Some((id, prev_s, None, false));
                                                         }
                                                     }
                                                     if let Some(next_s) = status.next() {
-                                                        if tiny_chip(
+                                                        if icon_button(
                                                             ui,
-                                                            "->",
-                                                            p.surface_container_low,
+                                                            Icon::ArrowRight,
+                                                            24.0,
                                                             p.primary,
-                                                            Stroke::NONE,
+                                                            p.primary_container,
+                                                            card_fill,
+                                                            &format!("Move to {}", next_s.label()),
                                                         )
-                                                        .on_hover_text(format!(
-                                                            "Move to {}",
-                                                            next_s.label()
-                                                        ))
                                                         .clicked()
                                                         {
-                                                            move_action = Some((id, next_s));
+                                                            move_req =
+                                                                Some((id, next_s, None, false));
                                                         }
                                                     }
 
@@ -1664,7 +1963,7 @@ impl TodoApp {
                                                             )
                                                             .clicked()
                                                             {
-                                                                delete_id = Some(id);
+                                                                delete_req = Some(id);
                                                             }
                                                             if icon_button(
                                                                 ui,
@@ -1677,21 +1976,7 @@ impl TodoApp {
                                                             )
                                                             .clicked()
                                                             {
-                                                                self.editing_id = Some(id);
-                                                                self.editing_text =
-                                                                    task.text.clone();
-                                                                self.editing_due = task
-                                                                    .due_at
-                                                                    .clone()
-                                                                    .unwrap_or_default();
-                                                                self.editing_priority =
-                                                                    task.priority;
-                                                                self.editing_category =
-                                                                    task.category;
-                                                                self.editing_recurrence =
-                                                                    task.recurrence;
-                                                                self.editing_notes =
-                                                                    task.notes.clone();
+                                                                edit_req = Some(id);
                                                             }
                                                         },
                                                     );
@@ -1699,17 +1984,7 @@ impl TodoApp {
                                             }
                                         });
 
-                                    // Also allow dragging from card background
-                                    let bg_drag = ui.interact(
-                                        card_resp.response.rect,
-                                        ui.make_persistent_id(("kanban_drag", id)),
-                                        Sense::drag(),
-                                    );
-                                    if bg_drag.drag_started() {
-                                        self.dragging_task_id = Some(id);
-                                    }
-
-                                    // Left accent bar for overdue / high priority
+                                    // Clipped left accent bar (never bleeds outside ScrollArea)
                                     if !is_editing
                                         && status != TaskStatus::Done
                                         && (is_overdue || task.priority == Priority::High)
@@ -1720,10 +1995,35 @@ impl TodoApp {
                                             Pos2::new(r.left() + 4.0, r.bottom() - 10.0),
                                         );
                                         ui.painter()
+                                            .with_clip_rect(clip)
                                             .rect_filled(bar, CornerRadius::same(2), p.error);
                                     }
 
+                                    // Determine exact drop insertion slot while dragging
+                                    if hovered_col && chosen_before.is_none() {
+                                        if let Some(pos) = pointer_pos {
+                                            if pos.y < card_resp.response.rect.center().y {
+                                                chosen_before = Some(id);
+                                                indicator_y =
+                                                    Some(card_resp.response.rect.top() - 3.5);
+                                            }
+                                        }
+                                    }
+
                                     ui.add_space(7.0);
+                                }
+
+                                if hovered_col {
+                                    drop_target = Some((status, chosen_before));
+                                    if let Some(y) = indicator_y {
+                                        let line = Rect::from_min_max(
+                                            Pos2::new(ui.min_rect().left() + 4.0, y - 1.5),
+                                            Pos2::new(ui.max_rect().right() - 4.0, y + 1.5),
+                                        );
+                                        ui.painter()
+                                            .with_clip_rect(clip)
+                                            .rect_filled(line, CornerRadius::same(2), p.primary);
+                                    }
                                 }
                             });
                     });
@@ -1737,31 +2037,33 @@ impl TodoApp {
         if let Some(drag_id) = self.dragging_task_id {
             if let (Some(pos), Some(drag_task)) = (
                 pointer_pos,
-                tasks_snapshot.iter().find(|t| t.id == drag_id),
+                self.tasks.iter().find(|t| t.id == drag_id),
             ) {
                 egui::Area::new("kanban_drag_preview".into())
                     .interactable(false)
-                    .fixed_pos(pos + Vec2::new(10.0, 10.0))
+                    .fixed_pos(pos + Vec2::new(12.0, 10.0))
                     .order(egui::Order::Tooltip)
                     .show(ctx, |ui| {
                         Frame::NONE
                             .fill(p.surface_container_lowest)
                             .corner_radius(CornerRadius::same(12))
-                            .stroke(Stroke::new(1.5_f32, p.primary))
+                            .stroke(Stroke::new(1.6_f32, p.primary))
                             .shadow(p.card_shadow(true))
                             .inner_margin(Margin::symmetric(12, 8))
                             .show(ui, |ui| {
-                                ui.set_max_width(200.0);
+                                ui.set_max_width(220.0);
                                 ui.label(semibold_text(&drag_task.text, 12.8, p.on_surface));
                             });
                     });
             }
 
             if pointer_released {
-                if let Some(pos) = pointer_pos {
+                if let Some((status, before_id)) = drop_target {
+                    move_req = Some((drag_id, status, before_id, true));
+                } else if let Some(pos) = pointer_pos {
                     for (col_idx, status) in TaskStatus::ALL.iter().copied().enumerate() {
                         if col_rects[col_idx].contains(pos) {
-                            move_action = Some((drag_id, status));
+                            move_req = Some((drag_id, status, None, true));
                             break;
                         }
                     }
@@ -1770,9 +2072,12 @@ impl TodoApp {
             }
         }
 
-        // Apply quick-add in column
-        if let Some((status, text)) = quick_add_commit {
-            tasks_snapshot.insert(
+        // Apply deferred actions cleanly
+        if clear_done_req {
+            self.clear_completed();
+        }
+        if let Some((status, text)) = quick_add_req {
+            self.tasks.insert(
                 0,
                 Task {
                     id: next_id(),
@@ -1789,88 +2094,65 @@ impl TodoApp {
             );
             self.kanban_quick_add_text.clear();
             self.kanban_quick_add_col = None;
-            changed = true;
+            self.persist_tasks();
         }
-
-        // Apply column move (drag-drop OR arrow click)
-        if let Some((id, new_status)) = move_action {
-            let mut spawned: Option<Task> = None;
-            let mut msg: Option<String> = None;
-            if let Some(task) = tasks_snapshot.iter_mut().find(|t| t.id == id) {
-                let old_status = task.effective_status();
-                if old_status != new_status {
-                    task.set_status(new_status);
-                    changed = true;
-                    if old_status != TaskStatus::Done
-                        && new_status == TaskStatus::Done
-                        && task.recurrence != Recurrence::None
-                    {
-                        let next_due = task.recurrence.next_due(task.due_at.as_deref());
-                        spawned = Some(Task {
-                            id: next_id(),
-                            text: task.text.clone(),
-                            completed: false,
-                            status: Some(TaskStatus::Todo),
-                            due_at: next_due.clone(),
-                            notified: false,
-                            priority: task.priority,
-                            category: task.category,
-                            recurrence: task.recurrence,
-                            notes: task.notes.clone(),
-                        });
-                        msg = Some(match next_due {
-                            Some(d) => format!(
-                                "Done! Next {} scheduled for {}",
-                                task.recurrence.short_label(),
-                                format_friendly_due(&d, now)
-                            ),
-                            None => "Moved to Done · Next repeat added".to_string(),
-                        });
-                    } else {
-                        msg = Some(format!("Moved to {}", new_status.label()));
-                    }
-                }
-            }
-            if let Some(t) = spawned {
-                tasks_snapshot.insert(0, t);
-            }
-            if let Some(m) = msg {
-                self.show_toast(m, None);
+        if let Some((id, mins)) = snooze_req {
+            if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+                t.due_at = Some(
+                    (now + ChronoDuration::minutes(mins))
+                        .format(DUE_FORMAT)
+                        .to_string(),
+                );
+                t.notified = false;
+                self.persist_tasks();
             }
         }
-
-        // Apply delete
-        if let Some(id) = delete_id {
-            if let Some(pos) = tasks_snapshot.iter().position(|t| t.id == id) {
-                let removed = tasks_snapshot.remove(pos);
-                self.show_toast("Task deleted", Some((pos, removed)));
-                if self.editing_id == Some(id) {
-                    self.editing_id = None;
-                    self.input_error = None;
-                }
-                changed = true;
+        if let Some((id, checked)) = edit_check_toggle {
+            self.editing_status = if checked {
+                TaskStatus::Done
+            } else {
+                TaskStatus::Todo
+            };
+            if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+                t.set_status(self.editing_status);
+                self.persist_tasks();
             }
         }
-
-        if changed {
-            let mut state = self.shared.lock().unwrap();
-            state.tasks = tasks_snapshot;
-            save_tasks_to_disk(&state.save_path, &state.tasks);
+        if commit_edit_req {
+            self.commit_active_edit(now);
+        }
+        if cancel_edit_req {
+            self.cancel_edit();
+        }
+        if let Some(id) = edit_req {
+            if let Some(t) = self.tasks.iter().find(|t| t.id == id).cloned() {
+                self.begin_edit(&t);
+            }
+        }
+        if let Some(id) = delete_req {
+            self.delete_task(id);
+        }
+        if let Some((id, status, before_id, silent)) = move_req {
+            self.move_task(id, status, before_id, now, silent);
         }
     }
+}
 
+// ============================================================================
+// List View
+// ============================================================================
+
+impl TodoApp {
     fn render_task_list(
         &mut self,
         ui: &mut egui::Ui,
         now: NaiveDateTime,
         total: usize,
+        query: &str,
         p: &M3Palette,
     ) {
-        let mut tasks_snapshot = self.shared.lock().unwrap().tasks.clone();
-        let query = self.search_query.trim().to_lowercase();
-
-        // Filter indices
-        let mut visible_indices: Vec<usize> = tasks_snapshot
+        let mut visible_indices: Vec<usize> = self
+            .tasks
             .iter()
             .enumerate()
             .filter(|(_, t)| match self.filter {
@@ -1878,62 +2160,24 @@ impl TodoApp {
                 Filter::Active => !t.completed,
                 Filter::Completed => t.completed,
             })
-            .filter(|(_, t)| match self.category_filter {
-                Some(cat) => t.category == cat,
-                None => true,
-            })
-            .filter(|(_, t)| {
-                if query.is_empty() {
-                    true
-                } else {
-                    t.text.to_lowercase().contains(&query)
-                        || t.notes.to_lowercase().contains(&query)
-                        || t.category.label().to_lowercase().contains(&query)
-                }
-            })
+            .filter(|(_, t)| Self::matches_search_and_cat(t, self.category_filter, query))
             .map(|(i, _)| i)
             .collect();
 
-        // Sort visible indices
-        match self.sort_order {
-            SortOrder::Manual => {}
-            SortOrder::DueSoon => {
-                visible_indices.sort_by(|&a, &b| {
-                    let ta = &tasks_snapshot[a];
-                    let tb = &tasks_snapshot[b];
-                    ta.completed.cmp(&tb.completed).then_with(|| {
-                        match (&ta.due_at, &tb.due_at) {
-                            (Some(da), Some(db)) => da.cmp(db),
-                            (Some(_), None) => std::cmp::Ordering::Less,
-                            (None, Some(_)) => std::cmp::Ordering::Greater,
-                            (None, None) => tb.id.cmp(&ta.id),
-                        }
-                    })
-                });
-            }
-            SortOrder::PriorityHigh => {
-                visible_indices.sort_by(|&a, &b| {
-                    let ta = &tasks_snapshot[a];
-                    let tb = &tasks_snapshot[b];
-                    ta.completed
-                        .cmp(&tb.completed)
-                        .then_with(|| tb.priority.cmp(&ta.priority))
-                        .then_with(|| tb.id.cmp(&ta.id))
-                });
-            }
-            SortOrder::Newest => {
-                visible_indices.sort_by(|&a, &b| tasks_snapshot[b].id.cmp(&tasks_snapshot[a].id));
-            }
-        }
+        self.sorted_indices(&mut visible_indices);
 
-        let mut changed = false;
-        let mut delete_id: Option<u128> = None;
-        let mut spawn_recurring: Vec<Task> = Vec::new();
-        let mut toast_msg: Option<String> = None;
+        let mut toggle_req: Option<(u128, bool)> = None;
+        let mut snooze_req: Option<(u128, i64)> = None;
+        let mut edit_req: Option<u128> = None;
+        let mut delete_req: Option<u128> = None;
+        let mut commit_edit_req = false;
+        let mut cancel_edit_req = false;
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                let clip = ui.clip_rect();
+
                 if visible_indices.is_empty() {
                     ui.add_space(16.0);
                     Frame::NONE
@@ -1948,7 +2192,7 @@ impl TodoApp {
                                     ui.allocate_exact_size(Vec2::splat(52.0), Sense::hover());
                                 let all_done = self.filter == Filter::Active
                                     && total > 0
-                                    && self.search_query.is_empty();
+                                    && query.is_empty();
                                 ui.painter().circle_filled(
                                     circle_rect.center(),
                                     26.0,
@@ -1968,7 +2212,7 @@ impl TodoApp {
                                     },
                                 );
                                 ui.add_space(12.0);
-                                let (title, desc) = if !self.search_query.is_empty() {
+                                let (title, desc) = if !query.is_empty() {
                                     ("No matching tasks", "Try a different search keyword.")
                                 } else {
                                     match self.filter {
@@ -1995,7 +2239,7 @@ impl TodoApp {
                 }
 
                 for idx in visible_indices {
-                    let task = &mut tasks_snapshot[idx];
+                    let task = &self.tasks[idx];
                     let id = task.id;
                     let is_overdue = is_task_overdue(task, now);
                     let is_editing = self.editing_id == Some(id);
@@ -2037,47 +2281,37 @@ impl TodoApp {
                             ui.set_width(ui.available_width());
 
                             if is_editing {
-                                self.render_edit_card(ui, task, p, &mut changed);
+                                let mut checked_val = task.completed;
+                                let (save, cancel, toggled) = render_edit_card_body(
+                                    ui,
+                                    id,
+                                    &mut checked_val,
+                                    &mut self.editing_text,
+                                    &mut self.editing_notes,
+                                    &mut self.editing_due,
+                                    &mut self.editing_status,
+                                    &mut self.editing_priority,
+                                    &mut self.editing_category,
+                                    &mut self.editing_recurrence,
+                                    self.editing_error.as_deref(),
+                                    p,
+                                );
+                                if toggled {
+                                    toggle_req = Some((id, checked_val));
+                                }
+                                if save {
+                                    commit_edit_req = true;
+                                }
+                                if cancel {
+                                    cancel_edit_req = true;
+                                }
                             } else {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 10.0;
 
-                                    let was_completed = task.completed;
-                                    if m3_checkbox(ui, &mut task.completed, p).changed() {
-                                        task.set_status(if task.completed {
-                                            TaskStatus::Done
-                                        } else {
-                                            TaskStatus::Todo
-                                        });
-                                        changed = true;
-                                        // Recurring rollover: spawn next scheduled occurrence!
-                                        if !was_completed
-                                            && task.completed
-                                            && task.recurrence != Recurrence::None
-                                        {
-                                            let next_due =
-                                                task.recurrence.next_due(task.due_at.as_deref());
-                                            spawn_recurring.push(Task {
-                                                id: next_id(),
-                                                text: task.text.clone(),
-                                                completed: false,
-                                                status: Some(TaskStatus::Todo),
-                                                due_at: next_due.clone(),
-                                                notified: false,
-                                                priority: task.priority,
-                                                category: task.category,
-                                                recurrence: task.recurrence,
-                                                notes: task.notes.clone(),
-                                            });
-                                            toast_msg = Some(match next_due {
-                                                Some(d) => format!(
-                                                    "Next {} task scheduled for {}",
-                                                    task.recurrence.short_label(),
-                                                    format_friendly_due(&d, now)
-                                                ),
-                                                None => "Next recurring task added".to_string(),
-                                            });
-                                        }
+                                    let mut checked_val = task.completed;
+                                    if m3_checkbox(ui, &mut checked_val, p).changed() {
+                                        toggle_req = Some((id, checked_val));
                                     }
 
                                     let actions_w = 64.0_f32;
@@ -2114,7 +2348,6 @@ impl TodoApp {
                                                 );
                                             }
 
-                                            // Badges row (status, due, priority, category, repeat, snooze)
                                             let in_prog =
                                                 task.effective_status() == TaskStatus::InProgress;
                                             let show_badges = in_prog
@@ -2193,7 +2426,6 @@ impl TodoApp {
                                                         );
                                                     }
 
-                                                    // One-click Snooze on overdue tasks
                                                     if is_overdue {
                                                         if tiny_chip(
                                                             ui,
@@ -2205,13 +2437,7 @@ impl TodoApp {
                                                         .on_hover_text("Snooze 15 minutes")
                                                         .clicked()
                                                         {
-                                                            task.due_at = Some(
-                                                                (now + ChronoDuration::minutes(15))
-                                                                    .format(DUE_FORMAT)
-                                                                    .to_string(),
-                                                            );
-                                                            task.notified = false;
-                                                            changed = true;
+                                                            snooze_req = Some((id, 15));
                                                         }
                                                         if tiny_chip(
                                                             ui,
@@ -2223,13 +2449,7 @@ impl TodoApp {
                                                         .on_hover_text("Snooze 1 hour")
                                                         .clicked()
                                                         {
-                                                            task.due_at = Some(
-                                                                (now + ChronoDuration::hours(1))
-                                                                    .format(DUE_FORMAT)
-                                                                    .to_string(),
-                                                            );
-                                                            task.notified = false;
-                                                            changed = true;
+                                                            snooze_req = Some((id, 60));
                                                         }
                                                     }
                                                 });
@@ -2237,7 +2457,6 @@ impl TodoApp {
                                         },
                                     );
 
-                                    // Right action icons
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 4.0;
                                         if icon_button(
@@ -2255,14 +2474,7 @@ impl TodoApp {
                                         )
                                         .clicked()
                                         {
-                                            self.editing_id = Some(id);
-                                            self.editing_text = task.text.clone();
-                                            self.editing_due =
-                                                task.due_at.clone().unwrap_or_default();
-                                            self.editing_priority = task.priority;
-                                            self.editing_category = task.category;
-                                            self.editing_recurrence = task.recurrence;
-                                            self.editing_notes = task.notes.clone();
+                                            edit_req = Some(id);
                                         }
                                         if icon_button(
                                             ui,
@@ -2275,7 +2487,7 @@ impl TodoApp {
                                         )
                                         .clicked()
                                         {
-                                            delete_id = Some(id);
+                                            delete_req = Some(id);
                                         }
                                     });
                                 });
@@ -2284,221 +2496,287 @@ impl TodoApp {
 
                     ui.data_mut(|d| d.insert_temp(card_id, frame_resp.response.rect));
 
-                    // Left accent bar for Overdue or High priority active tasks
-                    if !is_editing && !task.completed {
-                        let accent_color = if is_overdue {
-                            Some(p.error)
-                        } else if task.priority == Priority::High {
-                            Some(p.error)
-                        } else if task.priority == Priority::Medium {
-                            None
-                        } else {
-                            None
-                        };
-                        if let Some(bar_col) = accent_color {
-                            let r = frame_resp.response.rect;
-                            let bar = Rect::from_min_max(
-                                Pos2::new(r.left() + 1.0, r.top() + 12.0),
-                                Pos2::new(r.left() + 4.5, r.bottom() - 12.0),
-                            );
-                            ui.painter().rect_filled(bar, CornerRadius::same(2), bar_col);
-                        }
+                    // Clipped left accent bar for Overdue or High priority active tasks
+                    if !is_editing
+                        && !task.completed
+                        && (is_overdue || task.priority == Priority::High)
+                    {
+                        let r = frame_resp.response.rect;
+                        let bar = Rect::from_min_max(
+                            Pos2::new(r.left() + 1.0, r.top() + 12.0),
+                            Pos2::new(r.left() + 4.5, r.bottom() - 12.0),
+                        );
+                        ui.painter()
+                            .with_clip_rect(clip)
+                            .rect_filled(bar, CornerRadius::same(2), p.error);
                     }
 
                     ui.add_space(8.0);
                 }
             });
 
-        // Commit mutations cleanly
-        if !spawn_recurring.is_empty() {
-            for t in spawn_recurring {
-                tasks_snapshot.insert(0, t);
-            }
-            changed = true;
-        }
-
-        if let Some(id) = delete_id {
-            if let Some(pos) = tasks_snapshot.iter().position(|t| t.id == id) {
-                let removed = tasks_snapshot.remove(pos);
-                self.show_toast("Task deleted", Some((pos, removed)));
-                if self.editing_id == Some(id) {
-                    self.editing_id = None;
-                    self.input_error = None;
-                }
-                changed = true;
-            }
-        }
-
-        if let Some(msg) = toast_msg {
-            self.show_toast(msg, None);
-        }
-
-        if changed {
-            let mut state = self.shared.lock().unwrap();
-            state.tasks = tasks_snapshot;
-            save_tasks_to_disk(&state.save_path, &state.tasks);
-        }
-    }
-
-    fn render_edit_card(
-        &mut self,
-        ui: &mut egui::Ui,
-        task: &mut Task,
-        p: &M3Palette,
-        changed: &mut bool,
-    ) {
-        ui.horizontal(|ui| {
-            if m3_checkbox(ui, &mut task.completed, p).changed() {
-                task.set_status(if task.completed {
+        // Apply deferred actions cleanly
+        if let Some((id, checked)) = toggle_req {
+            self.move_task(
+                id,
+                if checked {
                     TaskStatus::Done
                 } else {
                     TaskStatus::Todo
-                });
-                *changed = true;
+                },
+                None,
+                now,
+                false,
+            );
+        }
+        if let Some((id, mins)) = snooze_req {
+            if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+                t.due_at = Some(
+                    (now + ChronoDuration::minutes(mins))
+                        .format(DUE_FORMAT)
+                        .to_string(),
+                );
+                t.notified = false;
+                self.persist_tasks();
             }
-            ui.add_space(6.0);
-            let edit_w = (ui.available_width() - 24.0).max(80.0);
-            Frame::NONE
-                .fill(p.surface_container_low)
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::symmetric(10, 6))
-                .show(ui, |ui| {
-                    ui.set_width(edit_w);
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.editing_text)
-                            .font(FontId::new(14.0, FontFamily::Proportional))
-                            .desired_width(ui.available_width())
-                            .frame(false),
-                    );
-                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        self.commit_edit(task, changed);
-                    }
-                });
-        });
+        }
+        if commit_edit_req {
+            self.commit_active_edit(now);
+        }
+        if cancel_edit_req {
+            self.cancel_edit();
+        }
+        if let Some(id) = edit_req {
+            if let Some(t) = self.tasks.iter().find(|t| t.id == id).cloned() {
+                self.begin_edit(&t);
+            }
+        }
+        if let Some(id) = delete_req {
+            self.delete_task(id);
+        }
+    }
 
-        ui.add_space(6.0);
+    fn commit_active_edit(&mut self, now: NaiveDateTime) {
+        let Some(id) = self.editing_id else {
+            return;
+        };
+        let new_due = match parse_optional_due(&self.editing_due) {
+            Ok(val) => val,
+            Err(msg) => {
+                self.editing_error = Some(msg);
+                return;
+            }
+        };
+
+        let mut spawned = None;
+        let mut toast_msg = None;
+
+        if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
+            let trimmed = self.editing_text.trim();
+            if !trimmed.is_empty() {
+                task.text = trimmed.to_string();
+            }
+            if task.due_at != new_due {
+                task.due_at = new_due;
+                task.notified = false;
+            }
+            let old_status = task.effective_status();
+            let new_status = self.editing_status;
+            task.set_status(new_status);
+            task.priority = self.editing_priority;
+            task.category = self.editing_category;
+            task.recurrence = self.editing_recurrence;
+            task.notes = self.editing_notes.trim().to_string();
+
+            if old_status != TaskStatus::Done && new_status == TaskStatus::Done {
+                if let Some((next_task, msg)) = spawn_recurrence_if_needed(task, now) {
+                    spawned = Some(next_task);
+                    toast_msg = Some(msg);
+                }
+            }
+        }
+
+        if let Some(next_t) = spawned {
+            self.tasks.insert(0, next_t);
+        }
+        self.persist_tasks();
+        self.cancel_edit();
+        if let Some(m) = toast_msg {
+            self.show_toast(m, None);
+        }
+    }
+}
+
+// ============================================================================
+// Shared Inline Edit Card (List & Kanban)
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn render_edit_card_body(
+    ui: &mut egui::Ui,
+    task_id: u128,
+    checked: &mut bool,
+    editing_text: &mut String,
+    editing_notes: &mut String,
+    editing_due: &mut String,
+    editing_status: &mut TaskStatus,
+    editing_priority: &mut Priority,
+    editing_category: &mut Category,
+    editing_recurrence: &mut Recurrence,
+    editing_error: Option<&str>,
+    p: &M3Palette,
+) -> (bool, bool, bool) {
+    let mut save = false;
+    let mut cancel = false;
+    let mut toggled = false;
+
+    ui.horizontal(|ui| {
+        if m3_checkbox(ui, checked, p).changed() {
+            toggled = true;
+        }
+        ui.add_space(4.0);
+        let edit_w = (ui.available_width() - 20.0).max(60.0);
         Frame::NONE
             .fill(p.surface_container_low)
             .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(10, 5))
+            .inner_margin(Margin::symmetric(8, 5))
             .show(ui, |ui| {
-                ui.set_width((ui.available_width() - 20.0).max(80.0));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.editing_notes)
-                        .hint_text(RichText::new("Notes (optional)...").color(p.muted))
-                        .font(FontId::new(12.0, FontFamily::Proportional))
+                ui.set_width(edit_w);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(editing_text)
+                        .font(FontId::new(13.5, FontFamily::Proportional))
                         .desired_width(ui.available_width())
+                        .frame(false),
+                );
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    save = true;
+                }
+            });
+    });
+
+    ui.add_space(5.0);
+    Frame::NONE
+        .fill(p.surface_container_low)
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.set_width((ui.available_width() - 16.0).max(60.0));
+            ui.add(
+                egui::TextEdit::singleline(editing_notes)
+                    .hint_text(RichText::new("Notes (optional)...").color(p.muted))
+                    .font(FontId::new(12.0, FontFamily::Proportional))
+                    .desired_width(ui.available_width())
+                    .frame(false),
+            );
+        });
+
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+        Frame::NONE
+            .fill(p.surface_container_low)
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(Margin::symmetric(7, 4))
+            .show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(editing_due)
+                        .hint_text(RichText::new("YYYY-MM-DD HH:MM").color(p.muted))
+                        .font(FontId::monospace(11.0))
+                        .desired_width(126.0)
                         .frame(false),
                 );
             });
 
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-            Frame::NONE
-                .fill(p.surface_container_low)
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::symmetric(8, 4))
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.editing_due)
-                            .hint_text(RichText::new("YYYY-MM-DD HH:MM").color(p.muted))
-                            .font(FontId::monospace(11.5))
-                            .desired_width(142.0)
-                            .frame(false),
-                    );
-                });
+        egui::ComboBox::from_id_salt(("edit_status", task_id))
+            .width(88.0)
+            .selected_text(semibold_text(editing_status.label(), 11.0, p.on_surface))
+            .show_ui(ui, |ui| {
+                for st in TaskStatus::ALL {
+                    ui.selectable_value(editing_status, st, st.label());
+                }
+            });
 
-            egui::ComboBox::from_id_salt(("edit_prio", task.id))
-                .width(76.0)
-                .selected_text(semibold_text(
-                    self.editing_priority.label(),
-                    11.5,
-                    p.priority_color(self.editing_priority),
-                ))
-                .show_ui(ui, |ui| {
-                    for pr in [Priority::High, Priority::Medium, Priority::Low] {
-                        ui.selectable_value(&mut self.editing_priority, pr, pr.full_label());
-                    }
-                });
+        egui::ComboBox::from_id_salt(("edit_prio", task_id))
+            .width(68.0)
+            .selected_text(semibold_text(
+                editing_priority.label(),
+                11.0,
+                p.priority_color(*editing_priority),
+            ))
+            .show_ui(ui, |ui| {
+                for pr in [Priority::High, Priority::Medium, Priority::Low] {
+                    ui.selectable_value(editing_priority, pr, pr.full_label());
+                }
+            });
 
-            egui::ComboBox::from_id_salt(("edit_cat", task.id))
-                .width(86.0)
-                .selected_text(semibold_text(
-                    self.editing_category.label(),
-                    11.5,
-                    p.on_surface_variant,
-                ))
-                .show_ui(ui, |ui| {
-                    for cat in Category::ALL {
-                        ui.selectable_value(&mut self.editing_category, cat, cat.label());
-                    }
-                });
-
-            egui::ComboBox::from_id_salt(("edit_rec", task.id))
-                .width(88.0)
-                .selected_text(semibold_text(
-                    self.editing_recurrence.label(),
-                    11.5,
-                    p.on_surface_variant,
-                ))
-                .show_ui(ui, |ui| {
-                    for rec in [
-                        Recurrence::None,
-                        Recurrence::Daily,
-                        Recurrence::Weekdays,
-                        Recurrence::Weekly,
-                    ] {
-                        ui.selectable_value(&mut self.editing_recurrence, rec, rec.label());
-                    }
-                });
-        });
-
-        ui.add_space(6.0);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if primary_pill_button(ui, "Save", 64.0, 28.0, p).clicked() {
-                self.commit_edit(task, changed);
-            }
-            let cancel_btn = egui::Button::new(semibold_text(
-                "Cancel",
-                12.0,
+        egui::ComboBox::from_id_salt(("edit_cat", task_id))
+            .width(78.0)
+            .selected_text(semibold_text(
+                editing_category.label(),
+                11.0,
                 p.on_surface_variant,
             ))
-            .fill(Color32::TRANSPARENT)
-            .stroke(Stroke::NONE)
-            .corner_radius(CornerRadius::same(14))
-            .min_size(Vec2::new(56.0, 28.0));
-            if ui.add(cancel_btn).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.input_error = None;
-                self.editing_id = None;
-            }
-        });
+            .show_ui(ui, |ui| {
+                for cat in Category::ALL {
+                    ui.selectable_value(editing_category, cat, cat.label());
+                }
+            });
+
+        egui::ComboBox::from_id_salt(("edit_rec", task_id))
+            .width(82.0)
+            .selected_text(semibold_text(
+                editing_recurrence.label(),
+                11.0,
+                p.on_surface_variant,
+            ))
+            .show_ui(ui, |ui| {
+                for rec in [
+                    Recurrence::None,
+                    Recurrence::Daily,
+                    Recurrence::Weekdays,
+                    Recurrence::Weekly,
+                ] {
+                    ui.selectable_value(editing_recurrence, rec, rec.label());
+                }
+            });
+    });
+
+    if let Some(err) = editing_error {
+        ui.add_space(4.0);
+        Frame::NONE
+            .fill(p.error_container)
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(8, 4))
+            .show(ui, |ui| {
+                ui.label(semibold_text(err, 11.0, p.on_error_container));
+            });
     }
 
-    fn commit_edit(&mut self, task: &mut Task, changed: &mut bool) {
-        let trimmed = self.editing_text.trim();
-        match parse_optional_due(&self.editing_due) {
-            Ok(new_due) => {
-                if !trimmed.is_empty() {
-                    task.text = trimmed.to_string();
-                }
-                if task.due_at != new_due {
-                    task.due_at = new_due;
-                    task.notified = false;
-                }
-                task.priority = self.editing_priority;
-                task.category = self.editing_category;
-                task.recurrence = self.editing_recurrence;
-                task.notes = self.editing_notes.trim().to_string();
-                self.input_error = None;
-                self.editing_id = None;
-                *changed = true;
-            }
-            Err(msg) => {
-                self.input_error = Some(msg);
-            }
+    ui.add_space(5.0);
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        if primary_pill_button(ui, "Save", 58.0, 26.0, p).clicked() {
+            save = true;
         }
-    }
+        let cancel_btn = egui::Button::new(semibold_text(
+            "Cancel",
+            11.5,
+            p.on_surface_variant,
+        ))
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(13))
+        .min_size(Vec2::new(50.0, 26.0));
+        if ui
+            .add(cancel_btn)
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .clicked()
+            || ui.input(|i| i.key_pressed(Key::Escape))
+        {
+            cancel = true;
+        }
+    });
+
+    (save, cancel, toggled)
 }
 
 // ============================================================================
@@ -2520,7 +2798,6 @@ fn render_date_picker(
         .corner_radius(CornerRadius::same(14))
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
-            // Month navigation
             ui.horizontal(|ui| {
                 if tiny_chip(ui, "<", p.surface_container_lowest, p.on_surface, Stroke::NONE)
                     .clicked()
@@ -2589,7 +2866,7 @@ fn render_date_picker(
 
                     let mut cell = 0usize;
                     while cell < offset + total_days {
-                        for _col in 0..7 {
+                        for _ in 0..7 {
                             if cell < offset || cell >= offset + total_days {
                                 ui.label("");
                             } else {
@@ -2598,16 +2875,12 @@ fn render_date_picker(
                                 let is_today = today.year() == picker.year
                                     && today.month() == picker.month
                                     && today.day() == day;
-                                let (bg, fg, border) = if is_sel {
-                                    (p.primary, p.on_primary, Stroke::NONE)
+                                let (bg, fg) = if is_sel {
+                                    (p.primary, p.on_primary)
                                 } else if is_today {
-                                    (
-                                        p.primary_container,
-                                        p.on_primary_container,
-                                        Stroke::NONE,
-                                    )
+                                    (p.primary_container, p.on_primary_container)
                                 } else {
-                                    (Color32::TRANSPARENT, p.on_surface, Stroke::NONE)
+                                    (Color32::TRANSPARENT, p.on_surface)
                                 };
                                 let btn = egui::Button::new(semibold_text(
                                     &day.to_string(),
@@ -2615,10 +2888,14 @@ fn render_date_picker(
                                     fg,
                                 ))
                                 .fill(bg)
-                                .stroke(border)
+                                .stroke(Stroke::NONE)
                                 .corner_radius(CornerRadius::same(8))
                                 .min_size(Vec2::new(28.0, 22.0));
-                                if ui.add(btn).clicked() {
+                                if ui
+                                    .add(btn)
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
                                     picker.selected_day = day;
                                 }
                             }
@@ -2659,7 +2936,25 @@ fn primary_pill_button(
         );
         painter.galley(rect.center() - galley.size() * 0.5, galley, p.on_primary);
     }
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    response.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn view_tab(ui: &mut egui::Ui, label: &str, selected: bool, p: &M3Palette) -> egui::Response {
+    let (bg, fg, border) = if selected {
+        (
+            p.surface_container_lowest,
+            p.on_surface,
+            Stroke::new(0.8_f32, p.outline_variant),
+        )
+    } else {
+        (Color32::TRANSPARENT, p.on_surface_variant, Stroke::NONE)
+    };
+    let btn = egui::Button::new(semibold_text(label, 12.0, fg))
+        .fill(bg)
+        .stroke(border)
+        .corner_radius(CornerRadius::same(13))
+        .min_size(Vec2::new(50.0, 26.0));
+    ui.add(btn).on_hover_cursor(CursorIcon::PointingHand)
 }
 
 fn segmented_tab(
@@ -2669,25 +2964,7 @@ fn segmented_tab(
     label: &str,
     p: &M3Palette,
 ) {
-    let selected = *current == value;
-    let (bg, fg) = if selected {
-        (p.surface_container_lowest, p.on_surface)
-    } else {
-        (Color32::TRANSPARENT, p.on_surface_variant)
-    };
-    let mut btn = egui::Button::new(semibold_text(label, 12.0, fg))
-        .fill(bg)
-        .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(13))
-        .min_size(Vec2::new(0.0, 26.0));
-    if selected {
-        btn = btn.stroke(Stroke::new(0.8_f32, p.outline_variant));
-    }
-    if ui
-        .add(btn)
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
-    {
+    if view_tab(ui, label, *current == value, p).clicked() {
         *current = value;
     }
 }
@@ -2714,7 +2991,7 @@ fn tiny_chip(
         .stroke(border)
         .corner_radius(CornerRadius::same(10))
         .min_size(Vec2::new(0.0, 22.0));
-    ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
+    ui.add(btn).on_hover_cursor(CursorIcon::PointingHand)
 }
 
 fn pill_badge(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) {
@@ -2768,7 +3045,7 @@ fn m3_checkbox(ui: &mut egui::Ui, checked: &mut bool, p: &M3Palette) -> egui::Re
         }
     }
 
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 // ============================================================================
@@ -2786,7 +3063,6 @@ fn spawn_background_worker(
         let mut last_reminder_check = Instant::now() - Duration::from_secs(10);
 
         while !stop.load(Ordering::Relaxed) {
-            // Drain tray menu events
             while let Ok(ev) = menu_rx.try_recv() {
                 match ev.id.0.as_str() {
                     "open" => {
@@ -2806,7 +3082,6 @@ fn spawn_background_worker(
                 }
             }
 
-            // Drain tray icon left-click events
             while let Ok(ev) = tray_rx.try_recv() {
                 if matches!(
                     ev,
@@ -2823,14 +3098,13 @@ fn spawn_background_worker(
                 }
             }
 
-            // Check due-time reminders every 5 seconds
             if last_reminder_check.elapsed() >= Duration::from_secs(5) {
                 last_reminder_check = Instant::now();
                 let now = Local::now().naive_local();
                 let mut due_notifications = Vec::new();
                 if let Ok(mut s) = shared.lock() {
                     let mut dirty = false;
-                    let enabled = s.settings.notifications_enabled;
+                    let enabled = s.notifications_enabled;
                     for task in &mut s.tasks {
                         if task.completed || task.notified {
                             continue;
@@ -2849,6 +3123,7 @@ fn spawn_background_worker(
                     }
                     if dirty {
                         save_tasks_to_disk(&s.save_path, &s.tasks);
+                        s.version += 1;
                         ctx.request_repaint();
                     }
                 }
@@ -2876,11 +3151,45 @@ fn build_auto_launcher(exe_path: Option<&str>, start_minimized: bool) -> Option<
     b.build().ok()
 }
 
+fn spawn_recurrence_if_needed(task: &Task, now: NaiveDateTime) -> Option<(Task, String)> {
+    if task.recurrence == Recurrence::None {
+        return None;
+    }
+    let next_due = task.recurrence.next_due(task.due_at.as_deref());
+    let msg = match &next_due {
+        Some(d) => format!(
+            "Done! Next {} scheduled for {}",
+            task.recurrence.short_label(),
+            format_friendly_due(d, now)
+        ),
+        None => "Done! Next recurring task added".to_string(),
+    };
+    Some((
+        Task {
+            id: next_id(),
+            text: task.text.clone(),
+            completed: false,
+            status: Some(TaskStatus::Todo),
+            due_at: next_due,
+            notified: false,
+            priority: task.priority,
+            category: task.category,
+            recurrence: task.recurrence,
+            notes: task.notes.clone(),
+        },
+        msg,
+    ))
+}
+
+/// Guaranteed strictly monotonic unique ID even within the same clock tick.
 fn next_id() -> u128 {
-    SystemTime::now()
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
-        .as_nanos()
+        .as_nanos();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed) as u128;
+    (nanos & !0xFFFF) | (seq & 0xFFFF)
 }
 
 fn send_notification(title: &str, body: &str) {
@@ -2891,10 +3200,15 @@ fn main() -> eframe::Result<()> {
     let start_minimized_arg = std::env::args().any(|a| a == "--minimized");
     let settings = load_settings(&get_data_dir().join("settings.json"));
     let (rgba, width, height) = build_app_icon_rgba(settings.accent);
+    let initial_size = if settings.kanban_view {
+        [980.0, 740.0]
+    } else {
+        [540.0, 720.0]
+    };
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([540.0, 720.0])
+            .with_inner_size(initial_size)
             .with_min_inner_size([440.0, 520.0])
             .with_title("Tasks")
             .with_icon(Arc::new(IconData {

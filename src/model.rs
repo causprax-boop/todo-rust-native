@@ -374,12 +374,7 @@ pub fn load_tasks(path: &PathBuf) -> Vec<Task> {
 }
 
 pub fn save_tasks_to_disk(path: &PathBuf, tasks: &[Task]) {
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(tasks) {
-        let _ = fs::write(path, json);
-    }
+    atomic_write_json(path, tasks);
 }
 
 pub fn load_settings(path: &PathBuf) -> UiSettings {
@@ -390,11 +385,25 @@ pub fn load_settings(path: &PathBuf) -> UiSettings {
 }
 
 pub fn save_settings_to_disk(path: &PathBuf, settings: &UiSettings) {
+    atomic_write_json(path, settings);
+}
+
+/// Write JSON to a temp file first, then atomically rename into place so a crash
+/// or power loss never leaves a truncated/corrupted tasks.json or settings.json.
+fn atomic_write_json<T: Serialize + ?Sized>(path: &PathBuf, value: &T) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    if let Ok(json) = serde_json::to_string_pretty(settings) {
-        let _ = fs::write(path, json);
+    let Ok(json) = serde_json::to_string_pretty(value) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if fs::write(&tmp, json).is_ok() {
+        if fs::rename(&tmp, path).is_err() {
+            // Fallback on filesystems where rename over existing fails
+            let _ = fs::remove_file(path);
+            let _ = fs::rename(&tmp, path);
+        }
     }
 }
 
@@ -407,4 +416,73 @@ pub fn export_backup(tasks: &[Task]) -> Result<PathBuf, String> {
     let json = serde_json::to_string_pretty(tasks).map_err(|e| e.to_string())?;
     fs::write(&dest, json).map_err(|e| e.to_string())?;
     Ok(dest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_task_deserializes_with_status_sync() {
+        let json = r#"{"id":1,"text":"Legacy","completed":true}"#;
+        let t: Task = serde_json::from_str(json).unwrap();
+        assert_eq!(t.effective_status(), TaskStatus::Done);
+        assert_eq!(t.priority, Priority::Medium);
+        assert_eq!(t.category, Category::None);
+        assert_eq!(t.recurrence, Recurrence::None);
+
+        let json_open = r#"{"id":2,"text":"Open","completed":false}"#;
+        let t2: Task = serde_json::from_str(json_open).unwrap();
+        assert_eq!(t2.effective_status(), TaskStatus::Todo);
+    }
+
+    #[test]
+    fn set_status_keeps_completed_in_sync() {
+        let mut t = Task {
+            id: 1,
+            text: "Test".into(),
+            completed: false,
+            status: None,
+            due_at: None,
+            notified: false,
+            priority: Priority::Low,
+            category: Category::Work,
+            recurrence: Recurrence::None,
+            notes: String::new(),
+        };
+        t.set_status(TaskStatus::InProgress);
+        assert_eq!(t.effective_status(), TaskStatus::InProgress);
+        assert!(!t.completed);
+        t.set_status(TaskStatus::Done);
+        assert!(t.completed);
+        t.set_status(TaskStatus::Todo);
+        assert!(!t.completed);
+    }
+
+    #[test]
+    fn due_date_validation() {
+        assert_eq!(parse_optional_due("  ").unwrap(), None);
+        assert_eq!(
+            parse_optional_due("2026-12-23 18:00").unwrap(),
+            Some("2026-12-23 18:00".to_string())
+        );
+        assert!(parse_optional_due("23/12/2026").is_err());
+        assert!(parse_optional_due("2026-13-45 99:99").is_err());
+    }
+
+    #[test]
+    fn days_in_month_handles_leap_years() {
+        assert_eq!(days_in_month(2024, 2), 29);
+        assert_eq!(days_in_month(2026, 2), 28);
+        assert_eq!(days_in_month(2026, 12), 31);
+        assert_eq!(days_in_month(2026, 4), 30);
+    }
+
+    #[test]
+    fn recurrence_weekdays_skips_weekend() {
+        let next = Recurrence::Weekdays.next_due(Some("2026-12-25 09:00")).unwrap();
+        let dt = NaiveDateTime::parse_from_str(&next, DUE_FORMAT).unwrap();
+        assert!(!matches!(dt.weekday(), Weekday::Sat | Weekday::Sun));
+        assert!(dt > Local::now().naive_local());
+    }
 }

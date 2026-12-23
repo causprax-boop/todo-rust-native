@@ -2,6 +2,26 @@
 
 All notable changes to **Tasks (`todo-rust-native`)** are documented in this file.
 
+## [0.3.1] - 2026-12-23
+
+### Improved
+- **Zero-clone frame loop:** Cached `tasks`, `settings`, and `M3Palette` locally in `TodoApp` with a `version` sync counter — eliminating per-frame deep clones and redundant mutex locks.
+- **Atomic safe persistence:** Saves `tasks.json` and `settings.json` via temporary file + atomic rename so a crash or power loss can never corrupt saved data.
+- **Strictly unique task IDs:** Monotonic atomic ID generator prevents ID collisions when adding/rolling over tasks rapidly.
+- **Major Kanban Board upgrades:**
+  - True **drag-and-drop reordering** both within and across columns with a crisp **insertion indicator line**.
+  - Dedicated drag grip handle (`⋮⋮`) with `Grab` / `Grabbing` cursors (never conflicts with buttons!).
+  - Vector-painted chevron **Move Left / Right** buttons instead of ASCII arrows.
+  - One-click **Snooze (`+15m` / `+1h`)** chips directly on overdue Kanban cards.
+  - **WIP indicator** badge on **In Progress** when 4+ tasks are active.
+  - **Clear** button directly in the **Done** column header.
+  - Compact single-row composer bar in **Board** mode (with expandable options toggle) for 35%+ more vertical card space.
+  - Fixed startup window sizing when launching directly into **Board** view (`980×740`).
+  - Added **Status** dropdown (`To Do` / `In Progress` / `Done`) inside inline card editing + validation error display inside the card.
+  - Fixed quick-add focus stealing bug and clipped left accent bars cleanly inside `ScrollArea`.
+- **Keyboard shortcuts:** `Ctrl+B` toggles **List / Board**, `Ctrl+F` / `Ctrl+K` focuses Search.
+- Added unit tests in `src/model.rs` covering legacy migration, status sync, date validation, leap years, and weekday recurrence.
+
 ## [0.3.0] - 2026-12-23
 
 ### Added
