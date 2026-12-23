@@ -1,41 +1,33 @@
 # Tasks (`todo-rust-native`)
 
-A fast, lightweight, pure-Rust Windows desktop to-do app styled with **Material Design 3** and native **Segoe UI / Cascadia Mono** typography.
+A fast, lightweight, pure-Rust Windows desktop to-do app styled with **Material Design 3**, native **Segoe UI / Cascadia Mono** typography, and animated **2D cat mood icons**.
 
-## Features (v0.5.0)
+## Features (v0.7.0)
 
-- **Clean, focused Material Design 3 To-Do List:** Native **Segoe UI** & **Cascadia Mono** typography, Light/Dark mode, and 5 accent colors (*Blue*, *Violet*, *Teal*, *Green*, *Amber*).
-- **Branded Windows notifications:** Registers `Tasks.RustTodo` per-user `AppUserModelId` so notifications show **Tasks** with your app icon (instead of Windows PowerShell). Includes a **Test notification** button in **Settings**.
-- **System tray & background reminders:** Closing the window hides it to the tray (left-click/double-click restores, right-click **Open Tasks / Quit**). Single-instance wake pops the existing window forward if launched again. Due-time reminders fire every 5 seconds even while hidden.
-- **Start at Windows login & start minimized:** Optional `--minimized` auto-launch argument so it opens quietly in the tray when you sign in.
-- **Visual date & time picker + quick presets:** Clickable calendar grid, hour/minute steppers, plus **+1m**, **+1h**, **6 PM**, and **Tmrw 9a** presets.
-- **Recurring tasks & snooze:** *Daily*, *Weekdays*, and *Weekly* recurrence automatically schedules the next occurrence when checked off. Overdue tasks include one-click **+15m / +1h** snooze chips.
-- **Priorities, categories & notes:** *High / Med / Low* priority accent stripes, color-coded tags (*Work*, *Personal*, *Study*, *Errands*), and optional task notes.
-- **Live search, filtering & sorting:** Instant search (`Ctrl+K` / `Ctrl+F`) across titles, notes, and tags; **All / Active / Done** segmented tabs; tag filters; and **Manual / Due soon / Priority / Newest** sorting.
-- **Undo delete toast & safe backups:** 5-second undo bar after deleting a task, atomic JSON saves, and timestamped **JSON backup export** to Documents/Downloads.
+- **Animated 2D cat mascot & task moods:**
+  - **Active cat:** Periodic natural eye blink for normal active tasks.
+  - **Sleeping cat:** Cozy breathing & drifting `z` for completed tasks.
+  - **Hurry cat:** Urgent wiggle & pulsing `!` for overdue and high-priority tasks.
+- **Always-on-top Mini Widget (`Ctrl+M`):** Pin a slim floating corner card (`320×290`) showing your cat mood and top 3 active tasks.
+- **Global Quick-Add Hotkey (`Ctrl+Shift+Space`):** Summon Tasks from anywhere on Windows and focus the input box instantly.
+- **Natural-language due-time parsing:** Type `"call mom tomorrow 6pm"`, `"stretch in 20m"`, or `"deep work in 1h 30m"` with a live auto-due preview badge.
+- **Subtasks / checklists:** Expandable per-task checklists with `done/total` progress badges.
+- **Drag-and-drop reordering:** Reorder tasks directly in the list (when Sort is *Manual*) with grip dots and a drop insertion line.
+- **Daily streak & weekly stats:** Tracks consecutive days and weekly completed task counts.
+- **Custom tags & colors:** Create and remove your own color-coded tags inside **Settings**.
+- **Morning digest notification:** Optional daily summary notification at your chosen hour.
+- **Font scale & Compact density:** Slider (`0.85×–1.25×`) and compact layout toggle in **Settings**.
+- **Branded Windows notifications & taskbar identity:** Native `SetCurrentProcessExplicitAppUserModelID` + byte-exact `tasks.ico` refresh so notifications show **Tasks** with your 2D cat icon.
+- **Backup Export & Import:** Export timestamped JSON backups and restore (Merge or Replace) right inside **Settings**.
+- **Automated CI/Releases:** GitHub Actions workflow (`.github/workflows/release.yml`) tests, compiles, builds the Inno Setup installer, and publishes releases on `v*` tags.
 
 ## Build & Run
 
-Requires [Rust](https://rustup.rs/) and Visual Studio C++ Build Tools on Windows.
-
 ```powershell
-# Run unit tests
 cargo test --release
-
-# Run in development
 cargo run
-
-# Build standalone release executable
 cargo build --release
 ```
 
-The compiled executable is created at `target\release\todo-rust-native.exe`.
-
-## Data storage
-
-- Tasks: `%LOCALAPPDATA%\RustTodo\tasks.json`
-- UI settings: `%LOCALAPPDATA%\RustTodo\settings.json`
-
-## Version management
-
-See [CHANGELOG.md](CHANGELOG.md) for release history. Use semantic Git tags (e.g. `v0.5.0`) and GitHub Releases to track versions and installers.
+Output executable: `target\release\todo-rust-native.exe`  
+Data location: `%LOCALAPPDATA%\RustTodo\` (`tasks.json`, `settings.json`, `tasks.ico`)

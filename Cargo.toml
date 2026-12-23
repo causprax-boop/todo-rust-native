@@ -1,8 +1,8 @@
 [package]
 name = "todo-rust-native"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
-description = "Material Design 3 pure-Rust Windows Tasks app with 2D cat mood icons (Sleep, Active, Hurry), tray, branded notifications, and reminders."
+description = "Material Design 3 pure-Rust Windows Tasks app with animated 2D cat icons, subtasks, drag-reorder, NLP due times, global hotkey, mini widget & morning digest."
 
 [dependencies]
 eframe = "0.31"
@@ -16,4 +16,4 @@ tray-icon = "0.29"
 raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Registry", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading"] }

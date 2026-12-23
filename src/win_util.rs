@@ -1,8 +1,12 @@
-//! Native Windows helpers for reliable show/hide/quit of hidden tray windows
-//! and single-instance wake-up (avoids eframe/winit viewport deadlock on SW_HIDE).
+//! Native Windows helpers for reliable tray show/hide/quit, single-instance wake,
+//! taskbar AUMID identity, always-on-top mini mode, window sizing, and Ctrl+Shift+Space hotkey.
 
 #[cfg(windows)]
 mod imp {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::Duration;
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE};
     use windows_sys::Win32::System::Registry::{
         RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE,
@@ -11,13 +15,21 @@ mod imp {
     use windows_sys::Win32::System::Threading::{
         CreateEventW, CreateMutexW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
     };
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        RegisterHotKey, UnregisterHotKey, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
+    };
+    use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        IsIconic, PostMessageW, SetForegroundWindow, ShowWindow, SW_HIDE, SW_RESTORE, SW_SHOW,
-        WM_CLOSE,
+        GetSystemMetrics, IsIconic, PeekMessageW, PostMessageW, SetForegroundWindow, SetWindowPos,
+        ShowWindow, HWND_NOTOPMOST, HWND_TOPMOST, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
+        WM_CLOSE, WM_HOTKEY,
     };
 
     const MUTEX_NAME: &str = "Local\\RustTodoSingleInstance\0";
     const WAKE_EVENT_NAME: &str = "Local\\RustTodoWakeEvent\0";
+    const HOTKEY_ID: i32 = 1;
+    const VK_SPACE: u32 = 0x20;
 
     fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().collect()
@@ -28,7 +40,6 @@ mod imp {
         wake_event: HANDLE,
     }
 
-    // Win32 handles can safely be sent to the background watcher thread.
     unsafe impl Send for SingleInstanceGuard {}
 
     impl SingleInstanceGuard {
@@ -50,8 +61,6 @@ mod imp {
         }
     }
 
-    /// Returns `Some(guard)` for the primary instance, or `None` if another instance
-    /// is already running (signaling it to restore its window if `signal_existing` is true).
     pub fn acquire_single_instance(signal_existing: bool) -> Option<SingleInstanceGuard> {
         let mutex_w = to_wide(MUTEX_NAME);
         let event_w = to_wide(WAKE_EVENT_NAME);
@@ -116,8 +125,53 @@ mod imp {
         }
     }
 
-    /// Registers a per-user AppUserModelID under HKCU\Software\Classes\AppUserModelId\<aumid>
-    /// so Windows toast notifications display "Tasks" and our app icon instead of PowerShell.
+    pub fn set_window_size(hwnd: isize, logical_w: f32, logical_h: f32, pixels_per_point: f32) {
+        if hwnd == 0 {
+            return;
+        }
+        unsafe {
+            let screen_w = (GetSystemMetrics(SM_CXSCREEN) - 40).max(320);
+            let screen_h = (GetSystemMetrics(SM_CYSCREEN) - 80).max(260);
+            let scale = pixels_per_point.clamp(0.75, 4.0);
+            let w = ((logical_w * scale).round() as i32).clamp(280, screen_w);
+            let h_px = ((logical_h * scale).round() as i32).clamp(220, screen_h);
+            SetWindowPos(
+                hwnd as _,
+                std::ptr::null_mut(),
+                0,
+                0,
+                w,
+                h_px,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    pub fn set_always_on_top(hwnd: isize, on_top: bool) {
+        if hwnd == 0 {
+            return;
+        }
+        unsafe {
+            let insert_after = if on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+            SetWindowPos(
+                hwnd as _,
+                insert_after,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    pub fn set_process_app_id(aumid: &str) {
+        let w = to_wide(&format!("{aumid}\0"));
+        unsafe {
+            let _ = SetCurrentProcessExplicitAppUserModelID(w.as_ptr());
+        }
+    }
+
     pub fn register_app_user_model_id(aumid: &str, display_name: &str, icon_path: &str) {
         let subkey_w = to_wide(&format!("Software\\Classes\\AppUserModelId\\{aumid}\0"));
         let mut hkey: HKEY = std::ptr::null_mut();
@@ -170,10 +224,35 @@ mod imp {
             RegCloseKey(hkey);
         }
     }
+
+    /// Registers global hotkey `Ctrl + Shift + Space` on a lightweight thread and invokes `on_press`.
+    pub fn spawn_global_hotkey_listener(
+        stop: Arc<AtomicBool>,
+        on_press: impl Fn() + Send + 'static,
+    ) {
+        thread::spawn(move || unsafe {
+            let mods = MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT;
+            if RegisterHotKey(std::ptr::null_mut(), HOTKEY_ID, mods, VK_SPACE) == 0 {
+                return;
+            }
+            let mut msg: MSG = std::mem::zeroed();
+            while !stop.load(Ordering::Relaxed) {
+                while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    if msg.message == WM_HOTKEY && msg.wParam as i32 == HOTKEY_ID {
+                        on_press();
+                    }
+                }
+                thread::sleep(Duration::from_millis(60));
+            }
+            UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID);
+        });
+    }
 }
 
 #[cfg(not(windows))]
 mod imp {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
     pub struct SingleInstanceGuard;
     impl SingleInstanceGuard {
         pub fn wake_event_raw(&self) -> isize {
@@ -189,10 +268,19 @@ mod imp {
     pub fn show_and_focus(_hwnd: isize) {}
     pub fn hide_to_tray(_hwnd: isize) {}
     pub fn request_close(_hwnd: isize) {}
+    pub fn set_window_size(_hwnd: isize, _w: f32, _h: f32, _ppp: f32) {}
+    pub fn set_always_on_top(_hwnd: isize, _on_top: bool) {}
+    pub fn set_process_app_id(_aumid: &str) {}
     pub fn register_app_user_model_id(_aumid: &str, _display_name: &str, _icon_path: &str) {}
+    pub fn spawn_global_hotkey_listener(
+        _stop: Arc<AtomicBool>,
+        _on_press: impl Fn() + Send + 'static,
+    ) {
+    }
 }
 
 pub use imp::{
     acquire_single_instance, hide_to_tray, poll_wake_event, register_app_user_model_id,
-    request_close, show_and_focus, SingleInstanceGuard,
+    request_close, set_always_on_top, set_process_app_id, set_window_size, show_and_focus,
+    spawn_global_hotkey_listener, SingleInstanceGuard,
 };

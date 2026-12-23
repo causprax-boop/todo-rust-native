@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 pub const APP_NAME: &str = "RustTodo";
 pub const DUE_FORMAT: &str = "%Y-%m-%d %H:%M";
+pub const DATE_FORMAT: &str = "%Y-%m-%d";
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
 pub enum Priority {
@@ -69,66 +70,25 @@ impl Recurrence {
             .and_then(|s| NaiveDateTime::parse_from_str(s, DUE_FORMAT).ok())
             .unwrap_or(now);
 
-        let mut next = match self {
-            Recurrence::None => return None,
-            Recurrence::Daily => base + ChronoDuration::days(1),
+        let step = |dt: NaiveDateTime| match self {
+            Recurrence::None => dt,
+            Recurrence::Daily => dt + ChronoDuration::days(1),
             Recurrence::Weekdays => {
-                let mut d = base + ChronoDuration::days(1);
+                let mut d = dt + ChronoDuration::days(1);
                 while matches!(d.weekday(), Weekday::Sat | Weekday::Sun) {
                     d += ChronoDuration::days(1);
                 }
                 d
             }
-            Recurrence::Weekly => base + ChronoDuration::days(7),
+            Recurrence::Weekly => dt + ChronoDuration::days(7),
         };
 
-        // Ensure the next occurrence is strictly in the future if completing a very old overdue task
+        let mut next = step(base);
         while next <= now {
-            next = match self {
-                Recurrence::None => break,
-                Recurrence::Daily => next + ChronoDuration::days(1),
-                Recurrence::Weekdays => {
-                    let mut d = next + ChronoDuration::days(1);
-                    while matches!(d.weekday(), Weekday::Sat | Weekday::Sun) {
-                        d += ChronoDuration::days(1);
-                    }
-                    d
-                }
-                Recurrence::Weekly => next + ChronoDuration::days(7),
-            };
+            next = step(next);
         }
 
         Some(next.format(DUE_FORMAT).to_string())
-    }
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum Category {
-    #[default]
-    None,
-    Work,
-    Personal,
-    Study,
-    Errands,
-}
-
-impl Category {
-    pub const ALL: [Category; 5] = [
-        Category::None,
-        Category::Work,
-        Category::Personal,
-        Category::Study,
-        Category::Errands,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Category::None => "No tag",
-            Category::Work => "Work",
-            Category::Personal => "Personal",
-            Category::Study => "Study",
-            Category::Errands => "Errands",
-        }
     }
 }
 
@@ -162,6 +122,30 @@ impl AccentColor {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct CustomTag {
+    pub name: String,
+    pub color_index: u8,
+}
+
+impl CustomTag {
+    pub fn defaults() -> Vec<Self> {
+        vec![
+            Self { name: "Work".into(), color_index: 0 },
+            Self { name: "Personal".into(), color_index: 1 },
+            Self { name: "Study".into(), color_index: 2 },
+            Self { name: "Errands".into(), color_index: 3 },
+        ]
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+pub struct Subtask {
+    pub id: u128,
+    pub text: String,
+    pub completed: bool,
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Task {
     pub id: u128,
@@ -173,12 +157,28 @@ pub struct Task {
     pub notified: bool,
     #[serde(default)]
     pub priority: Priority,
+    /// Tag name ("None" or "" means untagged; backward-compatible with old Category enum JSON strings!)
     #[serde(default)]
-    pub category: Category,
+    pub category: String,
     #[serde(default)]
     pub recurrence: Recurrence,
     #[serde(default)]
     pub notes: String,
+    #[serde(default)]
+    pub subtasks: Vec<Subtask>,
+}
+
+impl Task {
+    pub fn has_tag(&self) -> bool {
+        let t = self.category.trim();
+        !t.is_empty() && !t.eq_ignore_ascii_case("none")
+    }
+
+    pub fn subtask_counts(&self) -> (usize, usize) {
+        let total = self.subtasks.len();
+        let done = self.subtasks.iter().filter(|s| s.completed).count();
+        (done, total)
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -189,6 +189,16 @@ pub struct UiSettings {
     pub close_to_tray: bool,
     pub start_minimized: bool,
     pub notifications_enabled: bool,
+    pub font_scale: f32,
+    pub compact_mode: bool,
+    pub mini_mode: bool,
+    pub morning_digest_enabled: bool,
+    pub morning_digest_hour: u32,
+    pub last_digest_date: Option<String>,
+    pub custom_tags: Vec<CustomTag>,
+    pub streak_days: u32,
+    pub last_completed_date: Option<String>,
+    pub completed_history: Vec<String>,
 }
 
 impl Default for UiSettings {
@@ -199,7 +209,51 @@ impl Default for UiSettings {
             close_to_tray: true,
             start_minimized: false,
             notifications_enabled: true,
+            font_scale: 1.0,
+            compact_mode: false,
+            mini_mode: false,
+            morning_digest_enabled: false,
+            morning_digest_hour: 9,
+            last_digest_date: None,
+            custom_tags: CustomTag::defaults(),
+            streak_days: 0,
+            last_completed_date: None,
+            completed_history: Vec::new(),
         }
+    }
+}
+
+impl UiSettings {
+    pub fn record_completion(&mut self, today: NaiveDate) {
+        let today_str = today.format(DATE_FORMAT).to_string();
+        self.completed_history.push(today_str.clone());
+        // Keep last 400 completion records
+        if self.completed_history.len() > 400 {
+            let drain = self.completed_history.len() - 400;
+            self.completed_history.drain(0..drain);
+        }
+
+        if self.last_completed_date.as_deref() == Some(&today_str) {
+            return;
+        }
+        let yesterday = (today - ChronoDuration::days(1))
+            .format(DATE_FORMAT)
+            .to_string();
+        if self.last_completed_date.as_deref() == Some(&yesterday) {
+            self.streak_days = self.streak_days.saturating_add(1);
+        } else {
+            self.streak_days = 1;
+        }
+        self.last_completed_date = Some(today_str);
+    }
+
+    pub fn completed_this_week(&self, today: NaiveDate) -> usize {
+        let cutoff = today - ChronoDuration::days(6);
+        self.completed_history
+            .iter()
+            .filter_map(|s| NaiveDate::parse_from_str(s, DATE_FORMAT).ok())
+            .filter(|&d| d >= cutoff && d <= today)
+            .count()
     }
 }
 
@@ -324,8 +378,6 @@ pub fn save_settings_to_disk(path: &PathBuf, settings: &UiSettings) {
     atomic_write_json(path, settings);
 }
 
-/// Write JSON to a temp file first, then atomically rename into place so a crash
-/// or power loss never leaves a truncated/corrupted tasks.json or settings.json.
 fn atomic_write_json<T: Serialize + ?Sized>(path: &PathBuf, value: &T) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -336,7 +388,6 @@ fn atomic_write_json<T: Serialize + ?Sized>(path: &PathBuf, value: &T) {
     let tmp = path.with_extension("json.tmp");
     if fs::write(&tmp, json).is_ok() {
         if fs::rename(&tmp, path).is_err() {
-            // Fallback on filesystems where rename over existing fails
             let _ = fs::remove_file(path);
             let _ = fs::rename(&tmp, path);
         }
@@ -354,23 +405,59 @@ pub fn export_backup(tasks: &[Task]) -> Result<PathBuf, String> {
     Ok(dest)
 }
 
+pub fn find_latest_backup() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    for dir in [dirs::document_dir(), dirs::download_dir(), Some(get_data_dir())]
+        .into_iter()
+        .flatten()
+    {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if name.starts_with("tasks-backup-") && name.ends_with(".json") {
+                    if let Ok(meta) = entry.metadata() {
+                        if let Ok(modified) = meta.modified() {
+                            candidates.push((modified, p));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.into_iter().next().map(|(_, p)| p)
+}
+
+pub fn import_backup_file(path: &PathBuf) -> Result<Vec<Task>, String> {
+    let content = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let trimmed = content.trim_start_matches('\u{feff}');
+    serde_json::from_str::<Vec<Task>>(trimmed).map_err(|e| format!("Invalid backup JSON: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn legacy_task_and_kanban_fields_deserialize_cleanly() {
-        let json = r#"{"id":1,"text":"Legacy","completed":true,"status":"Done"}"#;
+        let json = r#"{"id":1,"text":"Legacy","completed":true,"status":"Done","category":"Work"}"#;
         let t: Task = serde_json::from_str(json).unwrap();
         assert!(t.completed);
         assert_eq!(t.priority, Priority::Medium);
-        assert_eq!(t.category, Category::None);
+        assert_eq!(t.category, "Work");
+        assert!(t.has_tag());
         assert_eq!(t.recurrence, Recurrence::None);
+        assert!(t.subtasks.is_empty());
+
+        let untagged: Task = serde_json::from_str(r#"{"id":2,"text":"Plain","completed":false,"category":"None"}"#).unwrap();
+        assert!(!untagged.has_tag());
 
         let settings_json = r#"{"dark_mode":true,"kanban_view":true}"#;
         let s: UiSettings = serde_json::from_str(settings_json).unwrap();
         assert!(s.dark_mode);
         assert!(s.close_to_tray);
+        assert_eq!(s.custom_tags.len(), 4);
     }
 
     #[test]
@@ -398,5 +485,19 @@ mod tests {
         let dt = NaiveDateTime::parse_from_str(&next, DUE_FORMAT).unwrap();
         assert!(!matches!(dt.weekday(), Weekday::Sat | Weekday::Sun));
         assert!(dt > Local::now().naive_local());
+    }
+
+    #[test]
+    fn streak_and_weekly_stats() {
+        let mut s = UiSettings::default();
+        let d1 = NaiveDate::from_ymd_opt(2026, 12, 21).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2026, 12, 22).unwrap();
+        let d3 = NaiveDate::from_ymd_opt(2026, 12, 23).unwrap();
+        s.record_completion(d1);
+        s.record_completion(d2);
+        s.record_completion(d2); // second task same day keeps streak=2
+        s.record_completion(d3);
+        assert_eq!(s.streak_days, 3);
+        assert_eq!(s.completed_this_week(d3), 4);
     }
 }

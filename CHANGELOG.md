@@ -2,6 +2,26 @@
 
 All notable changes to **Tasks (`todo-rust-native`)** are documented in this file.
 
+## [0.7.0] - 2026-12-23
+
+### Added
+- **Animated 2D cat moods:** Periodic eye blink on **Active**, cozy breathing & drifting `z` on **Sleep**, and subtle wiggle & pulsing `!` on **Hurry**.
+- **Always-on-top Mini Widget mode (`Ctrl+M`):** Floating `320×290` corner card showing the cat mood and top 3 active tasks.
+- **Global Quick-Add Hotkey (`Ctrl+Shift+Space`):** Win32 `RegisterHotKey` wakes Tasks from the tray and focuses the task box immediately.
+- **Natural-language due-time parsing (`src/nlp.rs`):** Extracts phrases like `"in 20m"`, `"in 1h 30m"`, `"tomorrow 9am"`, `"today at 6:30pm"`, `"gym 6pm"` with a live auto-due preview badge.
+- **Subtasks / checklists:** Expandable per-task checklists with `done/total` progress badges (also copied reset when a recurring task rolls over).
+- **Drag-and-drop reordering** in List view (when Sort is *Manual*) with grip dots and glowing insertion line.
+- **Daily streak & weekly completion stats** badge in the header.
+- **Custom tags & colors:** Create and delete custom tags with 6 color swatches in **Settings** (100% backward-compatible with old enum tags).
+- **Morning digest notification:** Optional daily summary at a configurable hour.
+- **Font size slider (`0.85×–1.25×`) & Compact mode** toggle in **Settings**.
+- **Import / restore JSON backup** (Merge or Replace) scanning Documents, Downloads, and AppData for `tasks-backup-*.json`.
+- **Native taskbar identity** via `SetCurrentProcessExplicitAppUserModelID("Tasks.RustTodo")`.
+- **GitHub Actions CI/Release workflow** (`.github/workflows/release.yml`) for automated testing, Windows builds, installer packaging, and release publishing on `v*` tags.
+
+### Fixed
+- Byte-exact `tasks.ico` refresh check in `ensure_notification_identity()` so icon updates with identical byte size always overwrite cleanly on upgrade.
+
 ## [0.6.0] - 2026-12-23
 
 ### Added

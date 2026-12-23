@@ -1,5 +1,8 @@
-use crate::model::{AccentColor, Category, Priority};
-use eframe::egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Shadow, Stroke, Vec2};
+use crate::model::{AccentColor, CustomTag, Priority};
+use eframe::egui::{
+    self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Shadow, Stroke,
+    Vec2,
+};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -186,27 +189,50 @@ impl M3Palette {
         }
     }
 
-    pub fn category_colors(&self, cat: Category) -> (Color32, Color32) {
+    pub fn tag_swatch(color_index: u8) -> Color32 {
+        match color_index % 6 {
+            0 => Color32::from_rgb(30, 100, 220),
+            1 => Color32::from_rgb(132, 68, 204),
+            2 => Color32::from_rgb(17, 130, 118),
+            3 => Color32::from_rgb(194, 104, 16),
+            4 => Color32::from_rgb(212, 58, 92),
+            _ => Color32::from_rgb(34, 139, 76),
+        }
+    }
+
+    pub fn tag_colors_by_index(&self, color_index: u8) -> (Color32, Color32) {
         if self.dark {
-            match cat {
-                Category::None => (self.surface_container, self.on_surface_variant),
-                Category::Work => (Color32::from_rgb(25, 58, 102), Color32::from_rgb(174, 203, 250)),
-                Category::Personal => (Color32::from_rgb(70, 42, 98), Color32::from_rgb(220, 191, 255)),
-                Category::Study => (Color32::from_rgb(18, 69, 64), Color32::from_rgb(154, 226, 217)),
-                Category::Errands => (Color32::from_rgb(88, 54, 16), Color32::from_rgb(253, 214, 152)),
+            match color_index % 6 {
+                0 => (Color32::from_rgb(25, 58, 102), Color32::from_rgb(174, 203, 250)),
+                1 => (Color32::from_rgb(70, 42, 98), Color32::from_rgb(220, 191, 255)),
+                2 => (Color32::from_rgb(18, 69, 64), Color32::from_rgb(154, 226, 217)),
+                3 => (Color32::from_rgb(88, 54, 16), Color32::from_rgb(253, 214, 152)),
+                4 => (Color32::from_rgb(92, 29, 48), Color32::from_rgb(255, 186, 205)),
+                _ => (Color32::from_rgb(22, 68, 42), Color32::from_rgb(156, 226, 178)),
             }
         } else {
-            match cat {
-                Category::None => (self.surface_container_low, self.on_surface_variant),
-                Category::Work => (Color32::from_rgb(219, 234, 254), Color32::from_rgb(30, 64, 175)),
-                Category::Personal => (Color32::from_rgb(243, 232, 255), Color32::from_rgb(107, 33, 168)),
-                Category::Study => (Color32::from_rgb(204, 251, 241), Color32::from_rgb(17, 94, 89)),
-                Category::Errands => (Color32::from_rgb(254, 243, 199), Color32::from_rgb(146, 64, 14)),
+            match color_index % 6 {
+                0 => (Color32::from_rgb(219, 234, 254), Color32::from_rgb(30, 64, 175)),
+                1 => (Color32::from_rgb(243, 232, 255), Color32::from_rgb(107, 33, 168)),
+                2 => (Color32::from_rgb(204, 251, 241), Color32::from_rgb(17, 94, 89)),
+                3 => (Color32::from_rgb(254, 243, 199), Color32::from_rgb(146, 64, 14)),
+                4 => (Color32::from_rgb(255, 228, 235), Color32::from_rgb(157, 23, 77)),
+                _ => (Color32::from_rgb(220, 246, 228), Color32::from_rgb(22, 101, 52)),
             }
         }
     }
 
-    pub fn apply(&self, ctx: &egui::Context) {
+    pub fn tag_colors_for_name(&self, name: &str, tags: &[CustomTag]) -> (Color32, Color32) {
+        if let Some(tag) = tags.iter().find(|t| t.name.eq_ignore_ascii_case(name)) {
+            self.tag_colors_by_index(tag.color_index)
+        } else {
+            let hash = name.bytes().fold(0u8, |acc, b| acc.wrapping_add(b));
+            self.tag_colors_by_index(hash)
+        }
+    }
+
+    pub fn apply(&self, ctx: &egui::Context, font_scale: f32) {
+        let s = font_scale.clamp(0.85, 1.25);
         let mut visuals = if self.dark {
             egui::Visuals::dark()
         } else {
@@ -268,19 +294,19 @@ impl M3Palette {
         style.spacing.scroll.bar_outer_margin = 2.0;
         style.text_styles.insert(
             egui::TextStyle::Body,
-            FontId::new(14.0, FontFamily::Proportional),
+            FontId::new(14.0 * s, FontFamily::Proportional),
         );
         style.text_styles.insert(
             egui::TextStyle::Small,
-            FontId::new(11.5, FontFamily::Proportional),
+            FontId::new(11.5 * s, FontFamily::Proportional),
         );
         style.text_styles.insert(
             egui::TextStyle::Button,
-            FontId::new(12.5, FontFamily::Name("semibold".into())),
+            FontId::new(12.5 * s, FontFamily::Name("semibold".into())),
         );
         style.text_styles.insert(
             egui::TextStyle::Heading,
-            FontId::new(24.0, FontFamily::Name("bold".into())),
+            FontId::new(24.0 * s, FontFamily::Name("bold".into())),
         );
         ctx.set_style(style);
     }
