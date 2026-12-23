@@ -395,14 +395,26 @@ fn atomic_write_json<T: Serialize + ?Sized>(path: &PathBuf, value: &T) {
 }
 
 pub fn export_backup(tasks: &[Task]) -> Result<PathBuf, String> {
-    let base_dir = dirs::document_dir()
-        .or_else(dirs::download_dir)
-        .unwrap_or_else(get_data_dir);
     let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
-    let dest = base_dir.join(format!("tasks-backup-{stamp}.json"));
+    let filename = format!("tasks-backup-{stamp}.json");
     let json = serde_json::to_string_pretty(tasks).map_err(|e| e.to_string())?;
-    fs::write(&dest, json).map_err(|e| e.to_string())?;
-    Ok(dest)
+
+    let mut last_err = "No writable backup folder found".to_string();
+    for dir in [dirs::document_dir(), dirs::download_dir(), Some(get_data_dir())]
+        .into_iter()
+        .flatten()
+    {
+        if let Err(e) = fs::create_dir_all(&dir) {
+            last_err = e.to_string();
+            continue;
+        }
+        let dest = dir.join(&filename);
+        match fs::write(&dest, &json) {
+            Ok(()) => return Ok(dest),
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    Err(last_err)
 }
 
 pub fn find_latest_backup() -> Option<PathBuf> {

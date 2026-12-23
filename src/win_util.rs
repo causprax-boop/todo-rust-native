@@ -20,10 +20,10 @@ mod imp {
     };
     use windows_sys::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetSystemMetrics, IsIconic, PeekMessageW, PostMessageW, SetForegroundWindow, SetWindowPos,
-        ShowWindow, HWND_NOTOPMOST, HWND_TOPMOST, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
-        WM_CLOSE, WM_HOTKEY,
+        GetSystemMetrics, IsIconic, IsWindowVisible, PeekMessageW, PostMessageW,
+        SetForegroundWindow, SetWindowPos, ShowWindow, HWND_NOTOPMOST, HWND_TOPMOST, MSG,
+        PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, WM_CLOSE, WM_HOTKEY,
     };
 
     const MUTEX_NAME: &str = "Local\\RustTodoSingleInstance\0";
@@ -122,6 +122,19 @@ mod imp {
         }
         unsafe {
             PostMessageW(hwnd as _, WM_CLOSE, 0, 0);
+        }
+    }
+
+    pub fn request_close_wake(hwnd: isize) {
+        if hwnd == 0 {
+            return;
+        }
+        unsafe {
+            let h = hwnd as _;
+            if IsWindowVisible(h) == 0 {
+                ShowWindow(h, SW_SHOWNOACTIVATE);
+            }
+            PostMessageW(h, WM_CLOSE, 0, 0);
         }
     }
 
@@ -268,6 +281,7 @@ mod imp {
     pub fn show_and_focus(_hwnd: isize) {}
     pub fn hide_to_tray(_hwnd: isize) {}
     pub fn request_close(_hwnd: isize) {}
+    pub fn request_close_wake(_hwnd: isize) {}
     pub fn set_window_size(_hwnd: isize, _w: f32, _h: f32, _ppp: f32) {}
     pub fn set_always_on_top(_hwnd: isize, _on_top: bool) {}
     pub fn set_process_app_id(_aumid: &str) {}
@@ -281,6 +295,7 @@ mod imp {
 
 pub use imp::{
     acquire_single_instance, hide_to_tray, poll_wake_event, register_app_user_model_id,
-    request_close, set_always_on_top, set_process_app_id, set_window_size, show_and_focus,
+    request_close, request_close_wake, set_always_on_top, set_process_app_id, set_window_size,
+    show_and_focus,
     spawn_global_hotkey_listener, SingleInstanceGuard,
 };

@@ -579,7 +579,7 @@ impl TodoApp {
             self.persist_tasks();
             self.show_toast(
                 format!(
-                    "Cleared {removed_count} sleeping task{}",
+                    "Cleared {removed_count} done task{}",
                     if removed_count == 1 { "" } else { "s" }
                 ),
                 None,
@@ -599,25 +599,41 @@ impl Drop for TodoApp {
 // ============================================================================
 
 impl eframe::App for TodoApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.sync_from_background();
 
-        if self.pending_hide_on_start {
-            self.pending_hide_on_start = false;
-            if let Ok(s) = self.shared.lock() {
-                win_util::hide_to_tray(s.hwnd.load(Ordering::Relaxed));
+        // Keep cached Win32 HWND valid for tray show/hide/quit.
+        if let Ok(s) = self.shared.lock() {
+            if s.hwnd.load(Ordering::Relaxed) == 0 {
+                if let Ok(wh) = frame.window_handle() {
+                    if let RawWindowHandle::Win32(h) = wh.as_raw() {
+                        s.hwnd.store(h.hwnd.get(), Ordering::Relaxed);
+                    }
+                }
             }
         }
 
+        let (quit_requested, cached_hwnd) = self
+            .shared
+            .lock()
+            .map(|s| (s.quit_requested, s.hwnd.load(Ordering::Relaxed)))
+            .unwrap_or((false, 0));
+
+        if quit_requested {
+            self._tray_icon = None;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
+
+        if self.pending_hide_on_start {
+            self.pending_hide_on_start = false;
+            win_util::hide_to_tray(cached_hwnd);
+        }
+
         if ctx.input(|i| i.viewport().close_requested()) {
-            let (quit_requested, hwnd) = self
-                .shared
-                .lock()
-                .map(|s| (s.quit_requested, s.hwnd.load(Ordering::Relaxed)))
-                .unwrap_or((false, 0));
-            if self.settings.close_to_tray && !quit_requested && self._tray_icon.is_some() {
+            if self.settings.close_to_tray && self._tray_icon.is_some() {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                win_util::hide_to_tray(hwnd);
+                win_util::hide_to_tray(cached_hwnd);
             }
         }
 
@@ -665,11 +681,11 @@ impl eframe::App for TodoApp {
         }
         let active = total - completed;
         let header_mood = if total > 0 && active == 0 {
-            CatMood::Sleep
+            CatMood::Happy
         } else if overdue_count > 0 {
             CatMood::Hurry
         } else {
-            CatMood::Active
+            CatMood::Sleep
         };
 
         // Compact Always-On-Top Mini Widget Mode
@@ -971,11 +987,14 @@ impl eframe::App for TodoApp {
                 });
 
                 ui.add_space(8.0);
-                ui.horizontal(|ui| {
+                let show_tag_chips = has_tags && !self.settings.custom_tags.is_empty();
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 5.0);
+
                     Frame::NONE
                         .fill(p.surface_container_low)
-                        .corner_radius(CornerRadius::same(16))
-                        .inner_margin(Margin::same(3))
+                        .corner_radius(CornerRadius::same(14))
+                        .inner_margin(Margin::same(2))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 2.0;
@@ -1003,33 +1022,14 @@ impl eframe::App for TodoApp {
                             });
                         });
 
-                    if completed > 0 {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let clear_done = egui::Button::new(semibold_text(
-                                "Clear done",
-                                12.0,
-                                p.error,
-                            ))
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::NONE)
-                            .corner_radius(CornerRadius::same(12))
-                            .min_size(Vec2::new(0.0, 26.0));
-                            if ui
-                                .add(clear_done)
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                self.clear_completed();
-                            }
-                        });
-                    }
-                });
+                    if show_tag_chips {
+                        let (sep_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(1.0, 16.0), Sense::hover());
+                        ui.painter().line_segment(
+                            [sep_rect.center_top(), sep_rect.center_bottom()],
+                            Stroke::new(1.0_f32, p.outline_variant),
+                        );
 
-                // Custom Tag filter chips
-                if has_tags && !self.settings.custom_tags.is_empty() {
-                    ui.add_space(7.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 4.0);
                         let all_selected = self.category_filter.is_none();
                         if tiny_chip(
                             ui,
@@ -1074,8 +1074,35 @@ impl eframe::App for TodoApp {
                                 self.category_filter = if selected { None } else { Some(tag.name) };
                             }
                         }
-                    });
-                }
+                    }
+
+                    if completed > 0 {
+                        let clear_btn = egui::Button::new(semibold_text(
+                            "Clear done",
+                            11.5,
+                            p.error,
+                        ))
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(12))
+                        .min_size(Vec2::new(0.0, 22.0));
+                        let clicked = if show_tag_chips {
+                            ui.add(clear_btn)
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .clicked()
+                        } else {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.add(clear_btn)
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                            })
+                            .inner
+                        };
+                        if clicked {
+                            self.clear_completed();
+                        }
+                    }
+                });
 
                 ui.add_space(9.0);
 
@@ -1113,7 +1140,7 @@ impl TodoApp {
                         let sub = if overdue > 0 {
                             format!("{overdue} hurry · {active} active")
                         } else if active == 0 {
-                            "All sleeping!".to_string()
+                            "All happy!".to_string()
                         } else {
                             format!("{active} active")
                         };
@@ -1167,7 +1194,7 @@ impl TodoApp {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.vertical_centered(|ui| {
-                                ui.label(semibold_text("All tasks sleeping!", 12.5, p.success));
+                                ui.label(semibold_text("All tasks done!", 12.5, p.success));
                             });
                         });
                 } else {
@@ -1177,7 +1204,7 @@ impl TodoApp {
                         let m = if is_od || task.priority == Priority::High {
                             CatMood::Hurry
                         } else {
-                            CatMood::Active
+                            CatMood::Sleep
                         };
                         Frame::NONE
                             .fill(p.surface_container_lowest)
@@ -1431,7 +1458,12 @@ impl TodoApp {
                                     .file_name()
                                     .and_then(|n| n.to_str())
                                     .unwrap_or("backup.json");
-                                self.show_toast(format!("Exported: {name}"), None);
+                                let folder = path
+                                    .parent()
+                                    .and_then(|d| d.file_name())
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("folder");
+                                self.show_toast(format!("Exported to {folder}: {name}"), None);
                             }
                             Err(err) => {
                                 self.show_toast(format!("Export failed: {err}"), None);
@@ -1908,14 +1940,14 @@ impl TodoApp {
                                         && total > 0
                                         && query.is_empty())
                                 {
-                                    CatMood::Sleep
+                                    CatMood::Happy
                                 } else {
-                                    CatMood::Active
+                                    CatMood::Sleep
                                 };
                                 ui.painter().circle_filled(
                                     cat_rect.center(),
                                     34.0,
-                                    if empty_mood == CatMood::Sleep {
+                                    if empty_mood == CatMood::Happy {
                                         p.success_container
                                     } else {
                                         p.primary_container
@@ -1928,7 +1960,7 @@ impl TodoApp {
                                     Color32::WHITE,
                                     Color32::from_rgb(244, 143, 177),
                                     Color32::from_rgb(22, 38, 68),
-                                    if empty_mood == CatMood::Sleep {
+                                    if empty_mood == CatMood::Happy {
                                         p.success
                                     } else {
                                         p.primary
@@ -1942,14 +1974,14 @@ impl TodoApp {
                                     match self.filter {
                                         Filter::All => (
                                             "No tasks yet",
-                                            "Type something above to wake up your first task.",
+                                            "Type something above to add your first task.",
                                         ),
                                         Filter::Active => (
-                                            "All tasks sleeping!",
-                                            "Purrfect — you finished everything.",
+                                            "All tasks done!",
+                                            "Purrfect — all cats are happy.",
                                         ),
                                         Filter::Completed => (
-                                            "No sleepy cats yet",
+                                            "No happy cats yet",
                                             "Click a cat icon on a task to complete it.",
                                         ),
                                     }
@@ -2011,7 +2043,7 @@ impl TodoApp {
 
                             if is_editing {
                                 let mut checked_val = task.completed;
-                                let (save, cancel, toggled) = render_edit_card_body(
+                                let (save, cancel, toggled, deleted) = render_edit_card_body(
                                     ui,
                                     id,
                                     &mut checked_val,
@@ -2025,16 +2057,21 @@ impl TodoApp {
                                     &self.settings.custom_tags,
                                     self.editing_error.as_deref(),
                                     p,
+                                    card_fill,
                                     time,
                                 );
-                                if toggled {
-                                    toggle_req = Some((id, checked_val));
-                                }
-                                if save {
-                                    commit_edit_req = true;
-                                }
-                                if cancel {
-                                    cancel_edit_req = true;
+                                if deleted {
+                                    delete_req = Some(id);
+                                } else {
+                                    if toggled {
+                                        toggle_req = Some((id, checked_val));
+                                    }
+                                    if save {
+                                        commit_edit_req = true;
+                                    }
+                                    if cancel {
+                                        cancel_edit_req = true;
+                                    }
                                 }
                             } else {
                                 ui.horizontal(|ui| {
@@ -2071,11 +2108,11 @@ impl TodoApp {
 
                                     let mut checked_val = task.completed;
                                     let mood = if task.completed {
-                                        CatMood::Sleep
+                                        CatMood::Happy
                                     } else if is_overdue || task.priority == Priority::High {
                                         CatMood::Hurry
                                     } else {
-                                        CatMood::Active
+                                        CatMood::Sleep
                                     };
                                     if cat_status_button(
                                         ui,
@@ -2563,19 +2600,21 @@ fn render_edit_card_body(
     custom_tags: &[CustomTag],
     editing_error: Option<&str>,
     p: &M3Palette,
+    card_fill: Color32,
     time: f64,
-) -> (bool, bool, bool) {
+) -> (bool, bool, bool, bool) {
     let mut save = false;
     let mut cancel = false;
     let mut toggled = false;
+    let mut deleted = false;
 
     ui.horizontal(|ui| {
         let mood = if *checked {
-            CatMood::Sleep
+            CatMood::Happy
         } else if urgent {
             CatMood::Hurry
         } else {
-            CatMood::Active
+            CatMood::Sleep
         };
         if cat_status_button(ui, checked, mood, p, 30.0, time).changed() {
             toggled = true;
@@ -2692,30 +2731,45 @@ fn render_edit_card_body(
     }
 
     ui.add_space(5.0);
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        if primary_pill_button(ui, "Save", 58.0, 26.0, p).clicked() {
-            save = true;
-        }
-        let cancel_btn = egui::Button::new(semibold_text(
-            "Cancel",
-            11.5,
-            p.on_surface_variant,
-        ))
-        .fill(Color32::TRANSPARENT)
-        .stroke(Stroke::NONE)
-        .corner_radius(CornerRadius::same(13))
-        .min_size(Vec2::new(50.0, 26.0));
-        if ui
-            .add(cancel_btn)
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .clicked()
-            || ui.input(|i| i.key_pressed(Key::Escape))
+    ui.horizontal(|ui| {
+        if icon_button(
+            ui,
+            Icon::Trash,
+            28.0,
+            p.error,
+            p.error_container,
+            card_fill,
+            "Delete task",
+        )
+        .clicked()
         {
-            cancel = true;
+            deleted = true;
         }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if primary_pill_button(ui, "Save", 58.0, 26.0, p).clicked() {
+                save = true;
+            }
+            let cancel_btn = egui::Button::new(semibold_text(
+                "Cancel",
+                11.5,
+                p.on_surface_variant,
+            ))
+            .fill(Color32::TRANSPARENT)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(13))
+            .min_size(Vec2::new(50.0, 26.0));
+            if ui
+                .add(cancel_btn)
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .clicked()
+                || ui.input(|i| i.key_pressed(Key::Escape))
+            {
+                cancel = true;
+            }
+        });
     });
 
-    (save, cancel, toggled)
+    (save, cancel, toggled, deleted)
 }
 
 // ============================================================================
@@ -2891,11 +2945,11 @@ fn segmented_tab(
     } else {
         (Color32::TRANSPARENT, p.on_surface_variant, Stroke::NONE)
     };
-    let btn = egui::Button::new(semibold_text(label, 12.0, fg))
+    let btn = egui::Button::new(semibold_text(label, 11.5, fg))
         .fill(bg)
         .stroke(border)
-        .corner_radius(CornerRadius::same(13))
-        .min_size(Vec2::new(50.0, 26.0));
+        .corner_radius(CornerRadius::same(12))
+        .min_size(Vec2::new(40.0, 22.0));
     if ui
         .add(btn)
         .on_hover_cursor(CursorIcon::PointingHand)
@@ -2960,17 +3014,29 @@ fn cat_status_button(
         let half = size_px * 0.5;
 
         let (halo, body, ear_inner, ink, accent, tip) = match mood {
-            CatMood::Sleep => (
+            CatMood::Happy => (
                 p.success_container,
                 if p.dark {
-                    Color32::from_rgb(100, 115, 112)
+                    Color32::from_rgb(186, 232, 200)
                 } else {
-                    Color32::from_rgb(189, 214, 198)
+                    Color32::from_rgb(208, 240, 218)
+                },
+                Color32::from_rgb(244, 143, 177),
+                Color32::from_rgb(20, 62, 38),
+                p.success,
+                "Happy (done) — click to reopen",
+            ),
+            CatMood::Sleep => (
+                p.primary_container,
+                if p.dark {
+                    Color32::from_rgb(176, 190, 214)
+                } else {
+                    Color32::from_rgb(218, 228, 246)
                 },
                 Color32::from_rgb(235, 178, 196),
-                Color32::from_rgb(38, 52, 48),
-                p.success,
-                "Sleeping (done) — click to reopen",
+                Color32::from_rgb(28, 42, 68),
+                p.primary,
+                "Sleeping (undone) — click to complete",
             ),
             CatMood::Active => (
                 p.primary_container,
@@ -3055,6 +3121,30 @@ fn spawn_background_worker(
                         };
                         win_util::request_close(hwnd);
                         ctx.request_repaint();
+
+                        // eframe 0.31 needs a follow-up WM_CLOSE / repaint to finish exiting
+                        // cleanly (especially when the window is hidden in the tray).
+                        let stop_retry = Arc::clone(&stop);
+                        let shared_retry = Arc::clone(&shared);
+                        let ctx_retry = ctx.clone();
+                        thread::spawn(move || {
+                            for attempt in 0..10 {
+                                thread::sleep(Duration::from_millis(120));
+                                if stop_retry.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                let h = shared_retry
+                                    .lock()
+                                    .map(|s| s.hwnd.load(Ordering::Relaxed))
+                                    .unwrap_or(0);
+                                if attempt >= 3 {
+                                    win_util::request_close_wake(h);
+                                } else {
+                                    win_util::request_close(h);
+                                }
+                                ctx_retry.request_repaint();
+                            }
+                        });
                     }
                     _ => {}
                 }
@@ -3114,7 +3204,7 @@ fn spawn_background_worker(
                         let active = s.tasks.iter().filter(|t| !t.completed).count();
                         let overdue = s.tasks.iter().filter(|t| is_task_overdue(t, now)).count();
                         digest_msg = Some(if active == 0 {
-                            "Good morning! All tasks are sleeping.".to_string()
+                            "Good morning! All tasks are done.".to_string()
                         } else if overdue > 0 {
                             format!("{overdue} hurry & {active} active tasks waiting today!")
                         } else {

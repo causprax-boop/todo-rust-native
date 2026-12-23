@@ -4,7 +4,9 @@ use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Sense, Shape, Stroke
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CatMood {
+    Happy,
     Sleep,
+    #[allow(dead_code)]
     Active,
     Hurry,
 }
@@ -176,7 +178,7 @@ pub fn paint_grip_dots(painter: &egui::Painter, rect: Rect, color: Color32) {
     }
 }
 
-/// Paints an animated flat 2D cat face for Sleep, Active, or Hurry moods.
+/// Paints an animated flat 2D cat face for Happy, Sleep, Active, or Hurry moods.
 pub fn paint_cat_face(
     painter: &egui::Painter,
     rect: Rect,
@@ -194,10 +196,10 @@ pub fn paint_cat_face(
     } else {
         0.0
     };
-    let breathe_y = if mood == CatMood::Sleep {
-        ((time * 2.0).sin() as f32) * 0.55 * u
-    } else {
-        0.0
+    let breathe_y = match mood {
+        CatMood::Sleep => ((time * 2.0).sin() as f32) * 0.55 * u,
+        CatMood::Happy => -((time * 3.6).sin().abs() as f32) * 0.7 * u,
+        _ => 0.0,
     };
     let c = Pos2::new(rect.center().x + wiggle_x, rect.center().y + breathe_y);
     let pt = |dx: f32, dy: f32| Pos2::new(c.x + dx * u, c.y + dy * u);
@@ -233,6 +235,39 @@ pub fn paint_cat_face(
     let ink_stroke = Stroke::new(line_w, ink_color);
 
     match mood {
+        CatMood::Happy => {
+            // Joyful ^ ^ smiling eyes
+            for sx in [-4.6_f32, 4.6] {
+                painter.line_segment([pt(sx - 2.3, 2.2), pt(sx, 0.2)], ink_stroke);
+                painter.line_segment([pt(sx, 0.2), pt(sx + 2.3, 2.2)], ink_stroke);
+            }
+            // Rosy blush cheeks
+            painter.circle_filled(pt(-7.1, 3.6), (1.55 * u).max(1.0), ear_inner_color);
+            painter.circle_filled(pt(7.1, 3.6), (1.55 * u).max(1.0), ear_inner_color);
+            // Tiny pink nose + happy smile
+            painter.add(Shape::convex_polygon(
+                vec![pt(-1.4, 3.3), pt(1.4, 3.3), pt(0.0, 4.7)],
+                ear_inner_color,
+                Stroke::NONE,
+            ));
+            painter.line_segment([pt(0.0, 4.7), pt(-1.6, 6.2)], ink_stroke);
+            painter.line_segment([pt(-1.6, 6.2), pt(-3.1, 5.2)], ink_stroke);
+            painter.line_segment([pt(0.0, 4.7), pt(1.6, 6.2)], ink_stroke);
+            painter.line_segment([pt(1.6, 6.2), pt(3.1, 5.2)], ink_stroke);
+            // Twinkling sparkle near ear
+            let pulse = 0.75 + 0.25 * ((time * 4.5).sin() as f32);
+            let sp = pt(11.0, -8.5);
+            let sp_r = 2.6 * u * pulse;
+            let sp_stroke = Stroke::new((1.15 * u).max(0.85), accent_color);
+            painter.line_segment(
+                [Pos2::new(sp.x - sp_r, sp.y), Pos2::new(sp.x + sp_r, sp.y)],
+                sp_stroke,
+            );
+            painter.line_segment(
+                [Pos2::new(sp.x, sp.y - sp_r), Pos2::new(sp.x, sp.y + sp_r)],
+                sp_stroke,
+            );
+        }
         CatMood::Sleep => {
             for sx in [-4.5_f32, 4.5] {
                 painter.line_segment([pt(sx - 2.2, 0.8), pt(sx, 2.2)], ink_stroke);
@@ -305,8 +340,8 @@ pub fn paint_brand_cat_badge(
 ) {
     let bg = match mood {
         CatMood::Hurry => p.error,
-        CatMood::Sleep => p.success,
-        CatMood::Active => p.primary,
+        CatMood::Happy => p.success,
+        CatMood::Sleep | CatMood::Active => p.primary,
     };
     painter.rect_filled(rect, CornerRadius::same(12), bg);
 
