@@ -1,0 +1,5 @@
+# Copy this file to key.properties (never commit key.properties or your .jks file!)
+storePassword=YOUR_STORE_PASSWORD
+keyPassword=YOUR_KEY_PASSWORD
+keyAlias=tasks-release
+storeFile=C:/Users/you/.android-keystores/tasks-release-key.jks
