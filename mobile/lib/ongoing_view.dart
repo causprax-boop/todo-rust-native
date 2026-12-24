@@ -18,6 +18,15 @@ class OngoingNotepadView extends StatelessWidget {
   final bool showAddLink;
   final String? linkError;
   final bool isSaving;
+  final bool isPreview;
+  final VoidCallback onTogglePreview;
+  final String timerDisplay;
+  final bool timerRunning;
+  final bool timerDone;
+  final int? timerCountdownSecs;
+  final VoidCallback onTimerStartPause;
+  final VoidCallback onTimerReset;
+  final ValueChanged<int?> onTimerMode;
   final VoidCallback onBack;
   final VoidCallback onToggleTask;
   final VoidCallback onEditTask;
@@ -51,6 +60,15 @@ class OngoingNotepadView extends StatelessWidget {
     required this.showAddLink,
     required this.linkError,
     required this.isSaving,
+    required this.isPreview,
+    required this.onTogglePreview,
+    required this.timerDisplay,
+    required this.timerRunning,
+    required this.timerDone,
+    required this.timerCountdownSecs,
+    required this.onTimerStartPause,
+    required this.onTimerReset,
+    required this.onTimerMode,
     required this.onBack,
     required this.onToggleTask,
     required this.onEditTask,
@@ -295,7 +313,81 @@ class OngoingNotepadView extends StatelessWidget {
                   ),
                 ],
               ),
-              SizedBox(height: 14),
+              SizedBox(height: 12),
+
+              // Focus Timer / Stopwatch strip
+              Container(
+                width: double.infinity,
+                padding: EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                decoration: BoxDecoration(
+                  color: timerDone ? p.successContainer : p.surfaceContainerLow,
+                  borderRadius: BorderRadius.circular(13),
+                  border: Border.all(
+                    color: timerRunning
+                        ? p.primary
+                        : (timerDone ? p.success : p.outlineVariant),
+                  ),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Text(
+                          timerDisplay,
+                          style: TextStyle(
+                            fontSize: 21,
+                            fontWeight: FontWeight.w700,
+                            fontFamily: 'monospace',
+                            color: timerDone
+                                ? p.success
+                                : (timerRunning ? p.primary : p.onSurface),
+                          ),
+                        ),
+                        SizedBox(width: 10),
+                        _tinyPillButton(
+                          label: timerRunning ? 'Pause' : 'Start',
+                          bg: timerRunning ? p.primaryContainer : p.primary,
+                          fg: timerRunning ? p.onPrimaryContainer : p.onPrimary,
+                          onTap: onTimerStartPause,
+                        ),
+                        SizedBox(width: 6),
+                        _tinyPillButton(
+                          label: 'Reset',
+                          bg: p.surfaceContainerLowest,
+                          fg: p.onSurfaceVariant,
+                          border: p.outlineVariant,
+                          onTap: onTimerReset,
+                        ),
+                      ],
+                    ),
+                    SizedBox(height: 7),
+                    Wrap(
+                      spacing: 5,
+                      runSpacing: 5,
+                      children: [
+                        for (final mode in [
+                          {'label': 'Stopwatch', 'secs': null},
+                          {'label': '15m', 'secs': 15 * 60},
+                          {'label': '25m', 'secs': 25 * 60},
+                          {'label': '45m', 'secs': 45 * 60},
+                        ])
+                          _tinyPillButton(
+                            label: mode['label'] as String,
+                            bg: timerCountdownSecs == mode['secs']
+                                ? p.primaryContainer
+                                : p.surfaceContainerLowest,
+                            fg: timerCountdownSecs == mode['secs']
+                                ? p.onPrimaryContainer
+                                : p.muted,
+                            onTap: () => onTimerMode(mode['secs'] as int?),
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              SizedBox(height: 12),
 
               // Notepad toolbar
               Wrap(
@@ -314,6 +406,27 @@ class OngoingNotepadView extends StatelessWidget {
                     bg: showAddLink ? p.primary : p.primaryContainer,
                     fg: showAddLink ? p.onPrimary : p.onPrimaryContainer,
                     onTap: onToggleAddLink,
+                  ),
+                  for (final fmt in [
+                    ['B', '**', 'bold'],
+                    ['•', '- ', ''],
+                    ['☐', '- [ ] ', ''],
+                    ['H', '# ', ''],
+                  ])
+                    if (!isPreview)
+                      _tinyPillButton(
+                        label: fmt[0],
+                        bg: p.surfaceContainerLowest,
+                        fg: p.onSurfaceVariant,
+                        border: p.outlineVariant,
+                        onTap: () => _applyFormat(fmt[1], fmt[2] == 'bold'),
+                      ),
+                  _tinyPillButton(
+                    label: isPreview ? 'Write' : 'Preview',
+                    bg: isPreview ? p.primary : p.surfaceContainerLowest,
+                    fg: isPreview ? p.onPrimary : p.primary,
+                    border: p.outlineVariant,
+                    onTap: onTogglePreview,
                   ),
                   SizedBox(width: 4),
                   Text(
@@ -400,33 +513,36 @@ class OngoingNotepadView extends StatelessWidget {
                 ),
               ],
 
-              // Multiline notepad area
+              // Multiline notepad area (or rendered Markdown Preview)
               SizedBox(height: 10),
               Container(
+                width: double.infinity,
                 padding: EdgeInsets.symmetric(horizontal: 14, vertical: 10),
                 decoration: BoxDecoration(
                   color: p.dark ? Color(0xFF181B22) : Color(0xFFFCFCF9),
                   borderRadius: BorderRadius.circular(14),
                   border: Border.all(color: p.outlineVariant),
                 ),
-                child: TextField(
-                  controller: noteController,
-                  onChanged: (_) => onNoteChanged(),
-                  maxLines: null,
-                  minLines: 8,
-                  style: TextStyle(
-                    fontSize: 14.0 * fontScale,
-                    color: p.onSurface,
-                    height: 1.45,
-                  ),
-                  decoration: InputDecoration(
-                    border: InputBorder.none,
-                    isCollapsed: true,
-                    hintText:
-                        'Start writing notes, drafts, or ideas...\nTip: Paste any URL or YouTube link here to embed it below.',
-                    hintStyle: TextStyle(fontSize: 13.0, color: p.muted),
-                  ),
-                ),
+                child: isPreview
+                    ? _buildMarkdownPreview(p)
+                    : TextField(
+                        controller: noteController,
+                        onChanged: (_) => onNoteChanged(),
+                        maxLines: null,
+                        minLines: 8,
+                        style: TextStyle(
+                          fontSize: 14.0 * fontScale,
+                          color: p.onSurface,
+                          height: 1.45,
+                        ),
+                        decoration: InputDecoration(
+                          border: InputBorder.none,
+                          isCollapsed: true,
+                          hintText:
+                              'Start writing notes, drafts, or ideas...\nTip: Paste any URL or YouTube link here to embed it below.',
+                          hintStyle: TextStyle(fontSize: 13.0, color: p.muted),
+                        ),
+                      ),
               ),
 
               // Embedded Links & YouTube cards
@@ -636,6 +752,184 @@ class OngoingNotepadView extends StatelessWidget {
         ),
       ],
     );
+  }
+
+  void _applyFormat(String token, bool wrapBold) {
+    final text = noteController.text;
+    final sel = noteController.selection;
+    final len = text.length;
+    var s = sel.isValid ? sel.start.clamp(0, len) : len;
+    var e = sel.isValid ? sel.end.clamp(0, len) : len;
+    if (s > e) {
+      final tmp = s;
+      s = e;
+      e = tmp;
+    }
+    final before = text.substring(0, s);
+    final selected = text.substring(s, e);
+    final after = text.substring(e);
+
+    if (wrapBold) {
+      final inner = selected.isEmpty ? 'bold' : selected;
+      final updated = '$before**$inner**$after';
+      noteController.text = updated;
+      noteController.selection = TextSelection(
+        baseOffset: s + 2,
+        extentOffset: s + 2 + inner.length,
+      );
+      onNoteChanged();
+      return;
+    }
+
+    final needNl = before.isNotEmpty && !before.endsWith('\n');
+    final inserted = needNl ? '\n$token' : token;
+    noteController.text = '$before$inserted$after';
+    noteController.selection = TextSelection.collapsed(offset: s + inserted.length);
+    onNoteChanged();
+  }
+
+  Widget _buildMarkdownPreview(M3Palette p) {
+    final raw = noteController.text;
+    if (raw.trim().isEmpty) {
+      return Padding(
+        padding: EdgeInsets.symmetric(vertical: 18),
+        child: Text(
+          'Nothing to preview yet — switch to Write to add notes.',
+          style: TextStyle(fontSize: 13.0 * fontScale, color: p.muted),
+        ),
+      );
+    }
+
+    final lines = raw.split('\n');
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: List.generate(lines.length, (idx) {
+        final line = lines[idx].replaceAll('\r', '');
+        final trimmed = line.trimLeft();
+        final leading = line.substring(0, line.length - trimmed.length);
+
+        if (trimmed.isEmpty) return SizedBox(height: 8);
+
+        if (trimmed.startsWith('### ')) {
+          return _richLine(trimmed.substring(4), 14.5 * fontScale, true, p.onSurface, p);
+        }
+        if (trimmed.startsWith('## ')) {
+          return _richLine(trimmed.substring(3), 16.0 * fontScale, true, p.onSurface, p);
+        }
+        if (trimmed.startsWith('# ')) {
+          return _richLine(trimmed.substring(2), 18.0 * fontScale, true, p.onSurface, p);
+        }
+        if (trimmed.startsWith('- [ ] ') || trimmed.startsWith('* [ ] ')) {
+          final rest = trimmed.substring(6);
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Checkbox(
+                value: false,
+                activeColor: p.primary,
+                visualDensity: VisualDensity.compact,
+                onChanged: (_) {
+                  lines[idx] = '$leading- [x] $rest';
+                  noteController.text = lines.join('\n');
+                  onNoteChanged();
+                },
+              ),
+              Expanded(child: _richLine(rest, 13.5 * fontScale, false, p.onSurface, p)),
+            ],
+          );
+        }
+        if (trimmed.startsWith('- [x] ') ||
+            trimmed.startsWith('- [X] ') ||
+            trimmed.startsWith('* [x] ') ||
+            trimmed.startsWith('* [X] ')) {
+          final rest = trimmed.substring(6);
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Checkbox(
+                value: true,
+                activeColor: p.primary,
+                visualDensity: VisualDensity.compact,
+                onChanged: (_) {
+                  lines[idx] = '$leading- [ ] $rest';
+                  noteController.text = lines.join('\n');
+                  onNoteChanged();
+                },
+              ),
+              Expanded(
+                child: Text(
+                  rest.replaceAll('**', ''),
+                  style: TextStyle(
+                    fontSize: 13.5 * fontScale,
+                    color: p.muted,
+                    decoration: TextDecoration.lineThrough,
+                  ),
+                ),
+              ),
+            ],
+          );
+        }
+        if (trimmed.startsWith('- ') || trimmed.startsWith('* ')) {
+          return Padding(
+            padding: EdgeInsets.symmetric(vertical: 2),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '•  ',
+                  style: TextStyle(
+                    fontSize: 14.0 * fontScale,
+                    fontWeight: FontWeight.w700,
+                    color: p.primary,
+                  ),
+                ),
+                Expanded(
+                  child: _richLine(trimmed.substring(2), 13.5 * fontScale, false, p.onSurface, p),
+                ),
+              ],
+            ),
+          );
+        }
+        return Padding(
+          padding: EdgeInsets.symmetric(vertical: 2),
+          child: _richLine(line, 13.5 * fontScale, false, p.onSurface, p),
+        );
+      }),
+    );
+  }
+
+  Widget _richLine(String line, double size, bool forceBold, Color color, M3Palette p) {
+    final spans = <TextSpan>[];
+    var rest = line;
+    var bold = forceBold;
+    while (true) {
+      final pos = rest.indexOf('**');
+      if (pos < 0) break;
+      final seg = rest.substring(0, pos);
+      if (seg.isNotEmpty) {
+        spans.add(TextSpan(
+          text: seg,
+          style: TextStyle(
+            fontSize: size,
+            fontWeight: bold ? FontWeight.w700 : FontWeight.w400,
+            color: color,
+          ),
+        ));
+      }
+      bold = !bold;
+      rest = rest.substring(pos + 2);
+    }
+    if (rest.isNotEmpty) {
+      spans.add(TextSpan(
+        text: rest,
+        style: TextStyle(
+          fontSize: size,
+          fontWeight: bold ? FontWeight.w700 : FontWeight.w400,
+          color: color,
+        ),
+      ));
+    }
+    return RichText(text: TextSpan(children: spans));
   }
 
   Widget _buildLinkItem({

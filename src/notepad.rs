@@ -306,3 +306,217 @@ fn mini_action_btn(ui: &mut egui::Ui, label: &str, fg: Color32, p: &M3Palette) -
         .min_size(Vec2::new(0.0, 21.0));
     ui.add(btn).on_hover_cursor(CursorIcon::PointingHand)
 }
+
+/// Inserts markdown formatting at the active char-index selection range (or end of text).
+/// For `bold == true`, wraps selected text in `**...**` (or inserts `**bold**`).
+pub fn apply_format_at_cursor(
+    text: &mut String,
+    selection: Option<(usize, usize)>,
+    token: &str,
+    wrap_bold: bool,
+) -> (usize, usize) {
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
+    let (mut s, mut e) = selection.unwrap_or((len, len));
+    s = s.min(len);
+    e = e.min(len);
+    if s > e {
+        std::mem::swap(&mut s, &mut e);
+    }
+
+    let before: String = chars[..s].iter().collect();
+    let selected: String = chars[s..e].iter().collect();
+    let after: String = chars[e..].iter().collect();
+
+    if wrap_bold {
+        let inner = if selected.is_empty() {
+            "bold"
+        } else {
+            selected.as_str()
+        };
+        let inserted = format!("**{inner}**");
+        let new_text = format!("{before}{inserted}{after}");
+        let new_start = s + 2;
+        let new_end = new_start + inner.chars().count();
+        *text = new_text;
+        return (new_start, new_end);
+    }
+
+    let need_nl = !before.is_empty() && !before.ends_with('\n');
+    let inserted = if need_nl {
+        format!("\n{token}")
+    } else {
+        token.to_string()
+    };
+    let caret = s + inserted.chars().count();
+    *text = format!("{before}{inserted}{after}");
+    (caret, caret)
+}
+
+/// Renders Markdown preview (`# Heading`, `- bullet`, `- [ ]` / `- [x]` clickable checkboxes, `**bold**`).
+/// Returns `true` if a checkbox was toggled and `text` was updated.
+pub fn render_markdown_preview(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    font_scale: f32,
+    p: &M3Palette,
+) -> bool {
+    if text.trim().is_empty() {
+        ui.label(
+            RichText::new("Nothing to preview yet — switch to Write to add notes.")
+                .size(12.8 * font_scale)
+                .color(p.muted),
+        );
+        return false;
+    }
+
+    let mut changed = false;
+    let lines: Vec<String> = text.split('\n').map(String::from).collect();
+    let mut updated_lines = lines.clone();
+
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 5.0;
+        for (idx, raw_line) in lines.iter().enumerate() {
+            let line = raw_line.trim_end_matches('\r');
+            let trimmed = line.trim_start();
+            let leading = &line[..line.len() - trimmed.len()];
+
+            if trimmed.is_empty() {
+                ui.add_space(4.0);
+                continue;
+            }
+
+            if let Some(rest) = trimmed.strip_prefix("### ") {
+                render_rich_inline(ui, rest, 14.2 * font_scale, true, p.on_surface, p);
+            } else if let Some(rest) = trimmed.strip_prefix("## ") {
+                render_rich_inline(ui, rest, 15.8 * font_scale, true, p.on_surface, p);
+            } else if let Some(rest) = trimmed.strip_prefix("# ") {
+                render_rich_inline(ui, rest, 17.8 * font_scale, true, p.on_surface, p);
+            } else if let Some(rest) = trimmed
+                .strip_prefix("- [ ] ")
+                .or_else(|| trimmed.strip_prefix("* [ ] "))
+            {
+                let mut checked = false;
+                ui.horizontal(|ui| {
+                    if ui.checkbox(&mut checked, "").changed() {
+                        updated_lines[idx] = format!("{leading}- [x] {rest}");
+                        changed = true;
+                    }
+                    render_rich_inline(ui, rest, 13.4 * font_scale, false, p.on_surface, p);
+                });
+            } else if let Some(rest) = trimmed
+                .strip_prefix("- [x] ")
+                .or_else(|| trimmed.strip_prefix("- [X] "))
+                .or_else(|| trimmed.strip_prefix("* [x] "))
+                .or_else(|| trimmed.strip_prefix("* [X] "))
+            {
+                let mut checked = true;
+                ui.horizontal(|ui| {
+                    if ui.checkbox(&mut checked, "").changed() {
+                        updated_lines[idx] = format!("{leading}- [ ] {rest}");
+                        changed = true;
+                    }
+                    render_rich_inline_strike(ui, rest, 13.4 * font_scale, p.muted, p);
+                });
+            } else if let Some(rest) = trimmed
+                .strip_prefix("- ")
+                .or_else(|| trimmed.strip_prefix("* "))
+            {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("•")
+                            .size(14.0 * font_scale)
+                            .strong()
+                            .color(p.primary),
+                    );
+                    render_rich_inline(ui, rest, 13.4 * font_scale, false, p.on_surface, p);
+                });
+            } else {
+                render_rich_inline(ui, line, 13.4 * font_scale, false, p.on_surface, p);
+            }
+        }
+    });
+
+    if changed {
+        *text = updated_lines.join("\n");
+    }
+    changed
+}
+
+fn render_rich_inline(
+    ui: &mut egui::Ui,
+    line: &str,
+    size: f32,
+    force_bold: bool,
+    color: Color32,
+    p: &M3Palette,
+) {
+    let mut job = egui::text::LayoutJob::default();
+    let mut rest = line;
+    let mut bold = force_bold;
+    let normal_font = egui::FontId::new(size, egui::FontFamily::Proportional);
+    let bold_font = egui::FontId::new(size, egui::FontFamily::Name("semibold".into()));
+
+    while let Some(pos) = rest.find("**") {
+        let seg = &rest[..pos];
+        if !seg.is_empty() {
+            append_with_links(&mut job, seg, if bold { &bold_font } else { &normal_font }, color, p.primary, false);
+        }
+        bold = !bold;
+        rest = &rest[pos + 2..];
+    }
+    if !rest.is_empty() {
+        append_with_links(&mut job, rest, if bold { &bold_font } else { &normal_font }, color, p.primary, false);
+    }
+    ui.add(egui::Label::new(job).wrap());
+}
+
+fn render_rich_inline_strike(
+    ui: &mut egui::Ui,
+    line: &str,
+    size: f32,
+    color: Color32,
+    p: &M3Palette,
+) {
+    let mut job = egui::text::LayoutJob::default();
+    let font = egui::FontId::new(size, egui::FontFamily::Proportional);
+    let cleaned = line.replace("**", "");
+    append_with_links(&mut job, &cleaned, &font, color, p.primary, true);
+    ui.add(egui::Label::new(job).wrap());
+}
+
+fn append_with_links(
+    job: &mut egui::text::LayoutJob,
+    text: &str,
+    font: &egui::FontId,
+    color: Color32,
+    link_color: Color32,
+    strike: bool,
+) {
+    let mut first = true;
+    for part in text.split_inclusive(' ') {
+        let is_link = part.trim_start().starts_with("https://")
+            || part.trim_start().starts_with("http://");
+        let _ = first;
+        first = false;
+        job.append(
+            part,
+            0.0,
+            egui::TextFormat {
+                font_id: font.clone(),
+                color: if is_link && !strike { link_color } else { color },
+                underline: if is_link && !strike {
+                    Stroke::new(1.0_f32, link_color)
+                } else {
+                    Stroke::NONE
+                },
+                strikethrough: if strike {
+                    Stroke::new(1.2_f32, color)
+                } else {
+                    Stroke::NONE
+                },
+                ..Default::default()
+            },
+        );
+    }
+}

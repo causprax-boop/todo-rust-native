@@ -70,4 +70,25 @@ void main() {
     expect(s.streakDays, 3);
     expect(s.completedThisWeek(d3), 4);
   });
+
+  test('merges sync payloads using updated_at and tombstones', () {
+    final local = [
+      Task(id: 1, text: 'Old local', updatedAt: 100),
+      Task(id: 2, text: 'Deleted task', updatedAt: 200),
+    ];
+    final remote = [
+      Task(id: 1, text: 'New remote', updatedAt: 300),
+      Task(id: 3, text: 'From PC', updatedAt: 250),
+    ];
+    final localDel = [DeletedTask(id: 2, deletedAt: 250)];
+    final res = mergeSyncPayloads(local, localDel, remote, [], 500);
+    expect(res.tasks.length, 2);
+    expect(res.tasks[0].id, 3);
+    expect(res.tasks[1].id, 1);
+    expect(res.tasks[1].text, 'New remote');
+    expect(res.deleted.length, 1);
+    expect(res.deleted[0].id, 2);
+    expect(isSafeAttachmentName('123-456.png'), true);
+    expect(isSafeAttachmentName('../secret.txt'), false);
+  });
 }

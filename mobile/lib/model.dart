@@ -267,6 +267,7 @@ class Task {
   List<Subtask> subtasks;
   List<TaskImage> images;
   List<TaskLink> links;
+  int updatedAt;
 
   Task({
     required this.id,
@@ -281,6 +282,7 @@ class Task {
     List<Subtask>? subtasks,
     List<TaskImage>? images,
     List<TaskLink>? links,
+    this.updatedAt = 0,
   })  : subtasks = subtasks ?? [],
         images = images ?? [],
         links = links ?? [];
@@ -312,6 +314,7 @@ class Task {
         'subtasks': subtasks.map((s) => s.toJson()).toList(),
         'images': images.map((i) => i.toJson()).toList(),
         'links': links.map((l) => l.toJson()).toList(),
+        'updated_at': updatedAt,
       };
 
   factory Task.fromJson(Map<String, dynamic> j) => Task(
@@ -342,7 +345,362 @@ class Task {
                 .map((e) => TaskLink.fromJson(Map<String, dynamic>.from(e)))
                 .toList()
             : [],
+        updatedAt: (j['updated_at'] is int)
+            ? j['updated_at'] as int
+            : ((j['updated_at'] is num) ? (j['updated_at'] as num).toInt() : 0),
       );
+}
+
+enum SyncMethod { none, localWifi, sharedFolder, githubGist }
+
+extension SyncMethodX on SyncMethod {
+  String get jsonValue {
+    switch (this) {
+      case SyncMethod.none:
+        return 'None';
+      case SyncMethod.localWifi:
+        return 'LocalWifi';
+      case SyncMethod.sharedFolder:
+        return 'SharedFolder';
+      case SyncMethod.githubGist:
+        return 'GitHubGist';
+    }
+  }
+
+  String get label {
+    switch (this) {
+      case SyncMethod.none:
+        return 'Off';
+      case SyncMethod.localWifi:
+        return 'Wi-Fi';
+      case SyncMethod.sharedFolder:
+        return 'Folder';
+      case SyncMethod.githubGist:
+        return 'GitHub';
+    }
+  }
+
+  static SyncMethod fromJson(dynamic raw) {
+    final s = (raw ?? 'None').toString().toLowerCase();
+    if (s == 'localwifi') return SyncMethod.localWifi;
+    if (s == 'sharedfolder') return SyncMethod.sharedFolder;
+    if (s == 'githubgist') return SyncMethod.githubGist;
+    return SyncMethod.none;
+  }
+}
+
+class DeletedTask {
+  int id;
+  int deletedAt;
+
+  DeletedTask({required this.id, required this.deletedAt});
+
+  Map<String, dynamic> toJson() => {'id': id, 'deleted_at': deletedAt};
+
+  factory DeletedTask.fromJson(Map<String, dynamic> j) => DeletedTask(
+        id: _parseId(j['id']),
+        deletedAt: j['deleted_at'] is int
+            ? j['deleted_at'] as int
+            : ((j['deleted_at'] is num) ? (j['deleted_at'] as num).toInt() : 0),
+      );
+}
+
+const int tombstoneTtlMs = 30 * 24 * 60 * 60 * 1000;
+
+int nowEpochMs() => DateTime.now().millisecondsSinceEpoch;
+
+class SyncConfig {
+  SyncMethod method;
+  bool autoSync;
+  String wifiHost;
+  String wifiPin;
+  String githubToken;
+  String githubGistId;
+  List<DeletedTask> deletedTombstones;
+  String? lastSyncAt;
+
+  SyncConfig({
+    this.method = SyncMethod.none,
+    this.autoSync = false,
+    this.wifiHost = '',
+    this.wifiPin = '',
+    this.githubToken = '',
+    this.githubGistId = '',
+    List<DeletedTask>? deletedTombstones,
+    this.lastSyncAt,
+  }) : deletedTombstones = deletedTombstones ?? [];
+
+  void recordDeletion(int id, int deletedAt) {
+    final idx = deletedTombstones.indexWhere((d) => d.id == id);
+    if (idx >= 0) {
+      if (deletedAt > deletedTombstones[idx].deletedAt) {
+        deletedTombstones[idx].deletedAt = deletedAt;
+      }
+    } else {
+      deletedTombstones.add(DeletedTask(id: id, deletedAt: deletedAt));
+    }
+    deletedTombstones.removeWhere((d) => deletedAt - d.deletedAt > tombstoneTtlMs);
+  }
+
+  void clearDeletion(int id) {
+    deletedTombstones.removeWhere((d) => d.id == id);
+  }
+
+  Map<String, dynamic> toJson() => {
+        'method': method.jsonValue,
+        'auto_sync': autoSync,
+        'wifi_host': wifiHost,
+        'wifi_pin': wifiPin,
+        'github_token': githubToken,
+        'github_gist_id': githubGistId,
+        'deleted_tombstones': deletedTombstones.map((d) => d.toJson()).toList(),
+        'last_sync_at': lastSyncAt,
+      };
+
+  factory SyncConfig.fromJson(Map<String, dynamic> j) => SyncConfig(
+        method: SyncMethodX.fromJson(j['method']),
+        autoSync: j['auto_sync'] == true,
+        wifiHost: (j['wifi_host'] ?? '').toString(),
+        wifiPin: (j['wifi_pin'] ?? '').toString(),
+        githubToken: (j['github_token'] ?? '').toString(),
+        githubGistId: (j['github_gist_id'] ?? '').toString(),
+        deletedTombstones: (j['deleted_tombstones'] is List)
+            ? (j['deleted_tombstones'] as List)
+                .whereType<Map>()
+                .map((e) => DeletedTask.fromJson(Map<String, dynamic>.from(e)))
+                .toList()
+            : [],
+        lastSyncAt: j['last_sync_at']?.toString(),
+      );
+}
+
+class SyncPayload {
+  int version;
+  List<Task> tasks;
+  List<DeletedTask> deleted;
+  List<CustomTag> customTags;
+  int streakDays;
+  String? lastCompletedDate;
+  List<String> completedHistory;
+
+  SyncPayload({
+    this.version = 1,
+    List<Task>? tasks,
+    List<DeletedTask>? deleted,
+    List<CustomTag>? customTags,
+    this.streakDays = 0,
+    this.lastCompletedDate,
+    List<String>? completedHistory,
+  })  : tasks = tasks ?? [],
+        deleted = deleted ?? [],
+        customTags = customTags ?? [],
+        completedHistory = completedHistory ?? [];
+
+  Map<String, dynamic> toJson() => {
+        'version': version,
+        'tasks': tasks.map((t) => t.toJson()).toList(),
+        'deleted': deleted.map((d) => d.toJson()).toList(),
+        'custom_tags': customTags.map((t) => t.toJson()).toList(),
+        'streak_days': streakDays,
+        'last_completed_date': lastCompletedDate,
+        'completed_history': completedHistory,
+      };
+
+  static SyncPayload parse(String raw) {
+    final trimmed = raw.replaceFirst('\uFEFF', '').trim();
+    if (trimmed.isEmpty) return SyncPayload();
+    final decoded = jsonDecode(trimmed);
+    if (decoded is List) {
+      return SyncPayload(
+        tasks: decoded
+            .whereType<Map>()
+            .map((e) => Task.fromJson(Map<String, dynamic>.from(e)))
+            .toList(),
+      );
+    }
+    if (decoded is Map) {
+      final m = Map<String, dynamic>.from(decoded);
+      final tasks = (m['tasks'] is List)
+          ? (m['tasks'] as List)
+              .whereType<Map>()
+              .map((e) => Task.fromJson(Map<String, dynamic>.from(e)))
+              .toList()
+          : <Task>[];
+      final del = (m['deleted'] is List)
+          ? (m['deleted'] as List)
+              .whereType<Map>()
+              .map((e) => DeletedTask.fromJson(Map<String, dynamic>.from(e)))
+              .toList()
+          : <DeletedTask>[];
+      final tags = (m['custom_tags'] is List)
+          ? (m['custom_tags'] as List)
+              .whereType<Map>()
+              .map((e) => CustomTag.fromJson(Map<String, dynamic>.from(e)))
+              .toList()
+          : <CustomTag>[];
+      final history = (m['completed_history'] is List)
+          ? (m['completed_history'] as List).map((e) => e.toString()).toList()
+          : <String>[];
+      return SyncPayload(
+        tasks: tasks,
+        deleted: del,
+        customTags: tags,
+        streakDays: m['streak_days'] is int ? m['streak_days'] as int : 0,
+        lastCompletedDate: m['last_completed_date']?.toString(),
+        completedHistory: history,
+      );
+    }
+    throw FormatException('Invalid sync payload');
+  }
+}
+
+class PairingInfo {
+  final String host;
+  final String pin;
+  PairingInfo(this.host, this.pin);
+}
+
+PairingInfo? parsePairingCode(String raw) {
+  final t = raw.trim();
+  if (!t.startsWith('tasks-sync://')) return null;
+  final uri = Uri.tryParse(t);
+  if (uri == null || uri.host.isEmpty) return null;
+  final port = uri.hasPort ? uri.port : 48765;
+  final pin = uri.queryParameters['pin'] ?? '';
+  return PairingInfo('${uri.host}:$port', pin);
+}
+
+class MergedMeta {
+  final List<CustomTag> tags;
+  final int streakDays;
+  final String? lastCompletedDate;
+  final List<String> completedHistory;
+  MergedMeta(this.tags, this.streakDays, this.lastCompletedDate, this.completedHistory);
+}
+
+MergedMeta mergeSyncMetadata(
+  List<CustomTag> localTags,
+  List<CustomTag> remoteTags,
+  int localStreak,
+  int remoteStreak,
+  String? localLastDate,
+  String? remoteLastDate,
+  List<String> localHistory,
+  List<String> remoteHistory,
+) {
+  final tags = List<CustomTag>.from(localTags);
+  for (final rt in remoteTags) {
+    if (rt.name.trim().isNotEmpty &&
+        !tags.any((t) => t.name.toLowerCase() == rt.name.toLowerCase())) {
+      tags.add(rt);
+    }
+  }
+  var streak = localStreak > remoteStreak ? localStreak : remoteStreak;
+  String? lastDate = localLastDate;
+  if (localLastDate == null && remoteLastDate != null) {
+    lastDate = remoteLastDate;
+  } else if (localLastDate != null &&
+      remoteLastDate != null &&
+      remoteLastDate.compareTo(localLastDate) > 0) {
+    lastDate = remoteLastDate;
+  }
+  final lc = <String, int>{};
+  for (final d in localHistory) lc[d] = (lc[d] ?? 0) + 1;
+  final rc = <String, int>{};
+  for (final d in remoteHistory) rc[d] = (rc[d] ?? 0) + 1;
+  final days = {...lc.keys, ...rc.keys}.toList()..sort();
+  final history = <String>[];
+  for (final day in days) {
+    final c = (lc[day] ?? 0) > (rc[day] ?? 0) ? (lc[day] ?? 0) : (rc[day] ?? 0);
+    for (var i = 0; i < c; i++) history.add(day);
+  }
+  if (history.length > 400) history.removeRange(0, history.length - 400);
+  return MergedMeta(tags, streak, lastDate, history);
+}
+
+class MergeResult {
+  final List<Task> tasks;
+  final List<DeletedTask> deleted;
+  MergeResult(this.tasks, this.deleted);
+}
+
+MergeResult mergeSyncPayloads(
+  List<Task> localTasks,
+  List<DeletedTask> localDeleted,
+  List<Task> remoteTasks,
+  List<DeletedTask> remoteDeleted,
+  int nowMs,
+) {
+  final delMap = <int, int>{};
+  for (final d in [...localDeleted, ...remoteDeleted]) {
+    final prev = delMap[d.id];
+    if (prev == null || d.deletedAt > prev) {
+      delMap[d.id] = d.deletedAt;
+    }
+  }
+  delMap.removeWhere((_, ts) => nowMs - ts > tombstoneTtlMs);
+
+  final localMap = {for (final t in localTasks) t.id: t};
+  final remoteMap = {for (final t in remoteTasks) t.id: t};
+  final merged = <Task>[];
+  final seen = <int>{};
+
+  for (final rt in remoteTasks) {
+    if (!localMap.containsKey(rt.id) && seen.add(rt.id)) {
+      final delTs = delMap[rt.id] ?? -1;
+      if (delTs <= rt.updatedAt) merged.add(rt);
+    }
+  }
+  for (final lt in localTasks) {
+    if (!seen.add(lt.id)) continue;
+    final rt = remoteMap[lt.id];
+    final chosen = (rt != null && rt.updatedAt > lt.updatedAt) ? rt : lt;
+    final delTs = delMap[chosen.id] ?? -1;
+    if (delTs <= chosen.updatedAt) merged.add(chosen);
+  }
+
+  final mergedDel = delMap.entries
+      .map((e) => DeletedTask(id: e.key, deletedAt: e.value))
+      .toList()
+    ..sort((a, b) => a.id.compareTo(b.id));
+
+  return MergeResult(merged, mergedDel);
+}
+
+bool isSafeAttachmentName(String name) =>
+    name.isNotEmpty &&
+    !name.contains('/') &&
+    !name.contains('\\') &&
+    !name.contains('..') &&
+    name.length <= 180 &&
+    RegExp(r'^[A-Za-z0-9\-_.]+$').hasMatch(name);
+
+/// Removes unreferenced files in `attachments/` older than 10 seconds.
+Future<int> cleanupOrphanedAttachments(String dataDir, List<Task> tasks) async {
+  if (dataDir.isEmpty) return 0;
+  final dir = Directory('$dataDir/attachments');
+  if (!await dir.exists()) return 0;
+  final referenced = <String>{};
+  for (final t in tasks) {
+    for (final img in t.images) {
+      referenced.add(img.file);
+    }
+  }
+  final now = DateTime.now();
+  var removed = 0;
+  try {
+    await for (final entity in dir.list()) {
+      if (entity is! File) continue;
+      final name = entity.path.split(RegExp(r'[\\/]')).last;
+      if (!isSafeAttachmentName(name) || referenced.contains(name)) continue;
+      final stat = await entity.stat();
+      if (now.difference(stat.modified).inSeconds >= 10) {
+        await entity.delete();
+        removed++;
+      }
+    }
+  } catch (_) {}
+  return removed;
 }
 
 class UiSettings {
@@ -354,6 +712,7 @@ class UiSettings {
   int streakDays;
   String? lastCompletedDate;
   List<String> completedHistory;
+  SyncConfig sync;
 
   UiSettings({
     this.darkMode = true,
@@ -364,8 +723,10 @@ class UiSettings {
     this.streakDays = 0,
     this.lastCompletedDate,
     List<String>? completedHistory,
+    SyncConfig? sync,
   })  : customTags = customTags ?? CustomTag.defaults(),
-        completedHistory = completedHistory ?? [];
+        completedHistory = completedHistory ?? [],
+        sync = sync ?? SyncConfig();
 
   void recordCompletion(DateTime today) {
     final todayStr = formatDateOnly(today);
@@ -405,6 +766,7 @@ class UiSettings {
         'streak_days': streakDays,
         'last_completed_date': lastCompletedDate,
         'completed_history': completedHistory,
+        'sync': sync.toJson(),
       };
 
   factory UiSettings.fromJson(Map<String, dynamic> j) => UiSettings(
@@ -425,6 +787,9 @@ class UiSettings {
         completedHistory: (j['completed_history'] is List)
             ? (j['completed_history'] as List).map((e) => e.toString()).toList()
             : [],
+        sync: (j['sync'] is Map)
+            ? SyncConfig.fromJson(Map<String, dynamic>.from(j['sync'] as Map))
+            : SyncConfig(),
       );
 }
 

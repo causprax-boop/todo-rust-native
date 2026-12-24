@@ -3038,6 +3038,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ea015e6c901a4b227b5ac92585b059d1720fe90df351638af4557da4823a5aca"
 
 [[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
+
+[[package]]
 name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3700,14 +3706,16 @@ dependencies = [
 
 [[package]]
 name = "todo-rust-native"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
+ "arboard",
  "auto-launch",
  "chrono",
  "dirs 6.0.0",
  "eframe",
  "image",
  "notify-rust",
+ "qrcode",
  "raw-window-handle",
  "serde",
  "serde_json",

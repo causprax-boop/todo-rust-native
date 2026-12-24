@@ -5,6 +5,7 @@ mod icons;
 mod model;
 mod nlp;
 mod notepad;
+mod sync;
 mod theme;
 mod win_util;
 
@@ -19,15 +20,23 @@ use icons::{
     paint_grip_dots, paint_icon, CatMood, Icon,
 };
 use model::{
-    copy_image_into_attachments, days_in_month, delete_attachment_file, export_backup,
-    extract_urls_from_text, extract_youtube_id, find_latest_backup, format_friendly_due,
-    get_attachments_dir, get_data_dir, import_backup_file, is_task_overdue, load_settings,
-    load_tasks, normalize_url, parse_optional_due, preset_today_18, preset_tomorrow_9,
-    save_settings_to_disk, save_tasks_to_disk, AccentColor, CustomTag, Filter, Priority,
-    Recurrence, SortOrder, Subtask, Task, TaskLink, UiSettings, APP_NAME, DATE_FORMAT, DUE_FORMAT,
+    cleanup_orphaned_attachments, copy_image_into_attachments, days_in_month,
+    delete_attachment_file, export_backup, extract_urls_from_text, extract_youtube_id,
+    find_latest_backup, format_friendly_due, get_attachments_dir, get_data_dir, import_backup_file,
+    is_task_overdue, load_settings, load_tasks, normalize_url, now_epoch_ms, parse_optional_due,
+    preset_today_18, preset_tomorrow_9, save_rgba_image_into_attachments, save_settings_to_disk,
+    save_tasks_to_disk, AccentColor, CustomTag, Filter, Priority, Recurrence, SortOrder, Subtask,
+    SyncMethod, Task, TaskLink, UiSettings, APP_NAME, DATE_FORMAT, DUE_FORMAT,
 };
 use nlp::extract_natural_due;
-use notepad::{render_link_card, render_youtube_embed_card, NotepadAssets};
+use notepad::{
+    apply_format_at_cursor, render_link_card, render_markdown_preview, render_youtube_embed_card,
+    NotepadAssets,
+};
+use sync::{
+    detect_local_ip, friendly_now, paint_qr_code, perform_outbound_sync, SyncLocalSnapshot,
+    SyncOutcome, WifiSyncServer,
+};
 use notify_rust::Notification;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::collections::HashSet;
@@ -113,6 +122,8 @@ enum AppTab {
     CurrentTask,
 }
 
+type SyncJobResult = Result<SyncOutcome, String>;
+
 struct TodoApp {
     tasks: Vec<Task>,
     settings: UiSettings,
@@ -145,6 +156,7 @@ struct TodoApp {
     // Filter / Search / Sort
     filter: Filter,
     category_filter: Option<String>,
+    show_search: bool,
     search_query: String,
     search_focus_requested: bool,
     sort_order: SortOrder,
@@ -172,6 +184,15 @@ struct TodoApp {
     new_tag_color: u8,
     pending_import: Option<(PathBuf, Vec<Task>)>,
 
+    // Sync engine state
+    wifi_server: Option<WifiSyncServer>,
+    sync_in_flight: bool,
+    sync_status: String,
+    sync_result_rx: Arc<Mutex<Option<SyncJobResult>>>,
+    cached_local_ip: String,
+    auto_sync_due_at: Option<Instant>,
+    auto_sync_startup_pending: bool,
+
     // UI overlays & tabs
     active_tab: AppTab,
     current_task_id: Option<u128>,
@@ -179,6 +200,16 @@ struct TodoApp {
     notepad_assets: NotepadAssets,
     notepad_text: String,
     notepad_dirty_at: Option<Instant>,
+    notepad_preview: bool,
+    notepad_cursor: Option<(usize, usize)>,
+    notepad_pending_cursor: Option<(usize, usize)>,
+    // Focus timer state for Ongoing task
+    timer_running: bool,
+    timer_task_id: Option<u128>,
+    timer_countdown_secs: Option<u32>,
+    timer_elapsed_secs: f64,
+    timer_last_tick: Option<Instant>,
+    timer_done: bool,
     show_add_link: bool,
     new_link_url: String,
     new_link_title: String,
@@ -199,6 +230,7 @@ impl TodoApp {
         let settings_path = data_dir.join("settings.json");
 
         let tasks = load_tasks(&save_path);
+        let _ = cleanup_orphaned_attachments(&tasks);
         let settings = load_settings(&settings_path);
         let palette = M3Palette::from_config(settings.dark_mode, settings.accent);
         let auto_launch_path = std::env::current_exe()
@@ -286,6 +318,18 @@ impl TodoApp {
             cc.egui_ctx.clone(),
         );
 
+        let wifi_server = if settings.sync.wifi_server_enabled {
+            WifiSyncServer::start(
+                settings.sync.wifi_port,
+                Arc::clone(&shared),
+                cc.egui_ctx.clone(),
+            )
+            .ok()
+        } else {
+            None
+        };
+        let cached_local_ip = detect_local_ip();
+
         // Global hotkey Ctrl+Shift+Space wakes window and focuses task input
         let hk_shared = Arc::clone(&shared);
         let hk_ctx = cc.egui_ctx.clone();
@@ -299,6 +343,12 @@ impl TodoApp {
             win_util::show_and_focus(hwnd);
             hk_ctx.request_repaint();
         });
+
+        let auto_sync_startup_pending = settings.sync.auto_sync
+            && matches!(
+                settings.sync.method.effective(),
+                SyncMethod::SharedFolder | SyncMethod::GitHubGist
+            );
 
         Self {
             tasks,
@@ -326,6 +376,7 @@ impl TodoApp {
             input_error: None,
             filter: Filter::All,
             category_filter: None,
+            show_search: false,
             search_query: String::new(),
             search_focus_requested: false,
             sort_order: SortOrder::Manual,
@@ -344,12 +395,28 @@ impl TodoApp {
             new_tag_name: String::new(),
             new_tag_color: 4,
             pending_import: None,
+            wifi_server,
+            sync_in_flight: false,
+            sync_status: String::new(),
+            sync_result_rx: Arc::new(Mutex::new(None)),
+            cached_local_ip,
+            auto_sync_due_at: None,
+            auto_sync_startup_pending,
             active_tab: AppTab::Tasks,
             current_task_id: None,
             current_subtask_draft: String::new(),
             notepad_assets: NotepadAssets::new(),
             notepad_text: String::new(),
             notepad_dirty_at: None,
+            notepad_preview: false,
+            notepad_cursor: None,
+            notepad_pending_cursor: None,
+            timer_running: false,
+            timer_task_id: None,
+            timer_countdown_secs: Some(25 * 60),
+            timer_elapsed_secs: 0.0,
+            timer_last_tick: None,
+            timer_done: false,
             show_add_link: false,
             new_link_url: String::new(),
             new_link_title: String::new(),
@@ -368,14 +435,147 @@ impl TodoApp {
             }
             if state.settings_version != self.seen_settings_version {
                 self.settings.last_digest_date = state.last_digest_date.clone();
+                self.settings.custom_tags = state.settings_snapshot.custom_tags.clone();
+                self.settings.streak_days = state.settings_snapshot.streak_days;
+                self.settings.last_completed_date =
+                    state.settings_snapshot.last_completed_date.clone();
+                self.settings.completed_history =
+                    state.settings_snapshot.completed_history.clone();
+                self.settings.sync.deleted_tombstones =
+                    state.settings_snapshot.sync.deleted_tombstones.clone();
+                self.settings.sync.last_sync_at =
+                    state.settings_snapshot.sync.last_sync_at.clone();
                 self.seen_settings_version = state.settings_version;
             }
             if state.hotkey_focus_composer {
                 state.hotkey_focus_composer = false;
+                self.show_settings = false;
                 self.active_tab = AppTab::Tasks;
                 self.show_composer = true;
                 self.composer_focus_requested = true;
             }
+        }
+
+        // Poll completed outbound sync jobs (Folder / GitHub Gist)
+        let finished = self.sync_result_rx.lock().ok().and_then(|mut s| s.take());
+        if let Some(result) = finished {
+            self.sync_in_flight = false;
+            match result {
+                Ok(out) => {
+                    self.tasks = out.tasks;
+                    self.settings.sync.deleted_tombstones = out.deleted;
+                    self.settings.custom_tags = out.tags;
+                    self.settings.streak_days = out.streak_days;
+                    self.settings.last_completed_date = out.last_completed_date;
+                    self.settings.completed_history = out.completed_history;
+                    self.settings.sync.last_sync_at = Some(friendly_now());
+                    if let Some(gid) = out.new_gist_id {
+                        self.settings.sync.github_gist_id = gid;
+                    }
+                    self.sync_status = out.message.clone();
+                    if let Ok(mut state) = self.shared.lock() {
+                        save_tasks_to_disk(&state.save_path, &self.tasks);
+                        state.tasks = self.tasks.clone();
+                        state.version += 1;
+                        self.seen_version = state.version;
+                    }
+                    save_settings_to_disk(&self.settings_path, &self.settings);
+                    if let Ok(mut st) = self.shared.lock() {
+                        st.settings_snapshot = self.settings.clone();
+                        st.settings_version += 1;
+                        self.seen_settings_version = st.settings_version;
+                    }
+                    self.show_toast(out.message, None);
+                }
+                Err(err) => {
+                    self.sync_status = format!("Sync error: {err}");
+                    self.show_toast(format!("Sync failed: {err}"), None);
+                }
+            }
+        }
+    }
+
+    fn trigger_sync(&mut self, ctx: &egui::Context) {
+        if self.sync_in_flight {
+            return;
+        }
+        let cfg = self.settings.sync.clone();
+        match cfg.method.effective() {
+            SyncMethod::None | SyncMethod::Other => {
+                self.show_toast("Select a sync method first", None);
+                return;
+            }
+            SyncMethod::LocalWifi => {
+                self.cached_local_ip = detect_local_ip();
+                if self.wifi_server.is_none() {
+                    match WifiSyncServer::start(
+                        cfg.wifi_port,
+                        Arc::clone(&self.shared),
+                        ctx.clone(),
+                    ) {
+                        Ok(srv) => {
+                            self.wifi_server = Some(srv);
+                            self.update_settings(ctx, |s| s.sync.wifi_server_enabled = true);
+                        }
+                        Err(err) => {
+                            self.sync_status = err.clone();
+                            self.show_toast(err, None);
+                            return;
+                        }
+                    }
+                }
+                self.sync_status = format!(
+                    "Listening at http://{}:{} — tap Sync on phone",
+                    self.cached_local_ip, cfg.wifi_port
+                );
+                return;
+            }
+            SyncMethod::SharedFolder | SyncMethod::GitHubGist => {}
+        }
+
+        self.sync_in_flight = true;
+        self.sync_status = format!("Syncing via {}...", cfg.method.label());
+        let snapshot = SyncLocalSnapshot {
+            tasks: self.tasks.clone(),
+            deleted: self.settings.sync.deleted_tombstones.clone(),
+            tags: self.settings.custom_tags.clone(),
+            streak_days: self.settings.streak_days,
+            last_completed_date: self.settings.last_completed_date.clone(),
+            completed_history: self.settings.completed_history.clone(),
+        };
+        let rx = Arc::clone(&self.sync_result_rx);
+        let ctx_c = ctx.clone();
+        thread::spawn(move || {
+            let res = perform_outbound_sync(&cfg, &snapshot);
+            if let Ok(mut slot) = rx.lock() {
+                *slot = Some(res);
+            }
+            ctx_c.request_repaint();
+        });
+    }
+
+    fn set_wifi_server_enabled(&mut self, ctx: &egui::Context, enabled: bool) {
+        if enabled {
+            self.cached_local_ip = detect_local_ip();
+            let port = self.settings.sync.wifi_port;
+            match WifiSyncServer::start(port, Arc::clone(&self.shared), ctx.clone()) {
+                Ok(srv) => {
+                    self.wifi_server = Some(srv);
+                    self.sync_status =
+                        format!("Server running on http://{}:{port}", self.cached_local_ip);
+                    self.update_settings(ctx, |s| s.sync.wifi_server_enabled = true);
+                }
+                Err(err) => {
+                    self.wifi_server = None;
+                    self.sync_status = err.clone();
+                    self.show_toast(err, None);
+                    self.update_settings(ctx, |s| s.sync.wifi_server_enabled = false);
+                }
+            }
+        } else {
+            self.wifi_server = None;
+            self.sync_status = "Wi-Fi server stopped".to_string();
+            self.update_settings(ctx, |s| s.sync.wifi_server_enabled = false);
         }
     }
 
@@ -385,6 +585,14 @@ impl TodoApp {
             state.tasks = self.tasks.clone();
             state.version += 1;
             self.seen_version = state.version;
+        }
+        if self.settings.sync.auto_sync
+            && matches!(
+                self.settings.sync.method.effective(),
+                SyncMethod::SharedFolder | SyncMethod::GitHubGist
+            )
+        {
+            self.auto_sync_due_at = Some(Instant::now() + Duration::from_secs(4));
         }
     }
 
@@ -515,6 +723,7 @@ impl TodoApp {
             subtasks: Vec::new(),
             images: Vec::new(),
             links: Vec::new(),
+            updated_at: now_epoch_ms(),
         };
 
         self.tasks.insert(0, task);
@@ -550,6 +759,7 @@ impl TodoApp {
         if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
             let was_completed = task.completed;
             task.completed = checked;
+            task.updated_at = now_epoch_ms();
             if !was_completed && checked {
                 newly_completed = true;
                 if let Some((next_t, msg)) = spawn_recurrence_if_needed(task, now) {
@@ -596,6 +806,7 @@ impl TodoApp {
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
                     if task.notes != self.notepad_text {
                         task.notes = self.notepad_text.clone();
+                        task.updated_at = now_epoch_ms();
                         self.persist_tasks();
                     }
                 }
@@ -616,6 +827,9 @@ impl TodoApp {
             .map(|t| t.notes.clone())
             .unwrap_or_default();
         self.notepad_dirty_at = None;
+        self.notepad_preview = false;
+        self.notepad_cursor = None;
+        self.notepad_pending_cursor = None;
         self.current_subtask_draft.clear();
         self.show_add_link = false;
         self.new_link_url.clear();
@@ -630,6 +844,7 @@ impl TodoApp {
             Ok(img) => {
                 if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
                     task.images.push(img);
+                    task.updated_at = now_epoch_ms();
                 }
                 self.persist_tasks();
                 self.show_toast("Image attached", None);
@@ -652,6 +867,12 @@ impl TodoApp {
                 }
             }
             self.expanded_subtasks.remove(&id);
+            self.settings.sync.record_deletion(id, now_epoch_ms());
+            save_settings_to_disk(&self.settings_path, &self.settings);
+            if let Ok(mut st) = self.shared.lock() {
+                st.settings_snapshot.sync.deleted_tombstones =
+                    self.settings.sync.deleted_tombstones.clone();
+            }
             self.persist_tasks();
             self.show_toast("Task deleted", Some((pos, removed)));
         }
@@ -668,6 +889,27 @@ impl TodoApp {
             if editing_removed {
                 self.cancel_edit();
             }
+            let del_ts = now_epoch_ms();
+            // Record tombstones for removed tasks before persisting
+            let old_ids: Vec<u128> = self
+                .shared
+                .lock()
+                .map(|s| {
+                    s.tasks
+                        .iter()
+                        .filter(|t| t.completed)
+                        .map(|t| t.id)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for id in old_ids {
+                self.settings.sync.record_deletion(id, del_ts);
+            }
+            save_settings_to_disk(&self.settings_path, &self.settings);
+            if let Ok(mut st) = self.shared.lock() {
+                st.settings_snapshot.sync.deleted_tombstones =
+                    self.settings.sync.deleted_tombstones.clone();
+            }
             self.persist_tasks();
             self.show_toast(
                 format!(
@@ -676,6 +918,51 @@ impl TodoApp {
                 ),
                 None,
             );
+        }
+    }
+
+    fn tick_focus_timer(&mut self) {
+        if !self.timer_running {
+            self.timer_last_tick = None;
+            return;
+        }
+        let now = Instant::now();
+        if let Some(last) = self.timer_last_tick {
+            self.timer_elapsed_secs += (now - last).as_secs_f64();
+        }
+        self.timer_last_tick = Some(now);
+
+        if let Some(target) = self.timer_countdown_secs {
+            if self.timer_elapsed_secs >= target as f64 {
+                self.timer_elapsed_secs = target as f64;
+                self.timer_running = false;
+                self.timer_last_tick = None;
+                self.timer_done = true;
+                let title = self
+                    .timer_task_id
+                    .and_then(|tid| self.tasks.iter().find(|t| t.id == tid))
+                    .map(|t| t.text.clone())
+                    .unwrap_or_else(|| "Current task".to_string());
+                if self.settings.notifications_enabled {
+                    send_notification("Focus timer done!", &title);
+                }
+                self.show_toast(format!("Timer finished: {title}"), None);
+            }
+        }
+    }
+
+    fn timer_display_text(&self) -> String {
+        let secs = match self.timer_countdown_secs {
+            Some(target) => (target as f64 - self.timer_elapsed_secs).max(0.0).ceil() as u64,
+            None => self.timer_elapsed_secs.floor() as u64,
+        };
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        let s = secs % 60;
+        if h > 0 {
+            format!("{h}:{m:02}:{s:02}")
+        } else {
+            format!("{m:02}:{s:02}")
         }
     }
 }
@@ -695,6 +982,7 @@ impl eframe::App for TodoApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.sync_from_background();
         self.notepad_assets.poll_yt_results(ctx);
+        self.tick_focus_timer();
 
         // Auto-save Ongoing notepad shortly after typing stops
         if let Some(dirty_at) = self.notepad_dirty_at {
@@ -749,7 +1037,9 @@ impl eframe::App for TodoApp {
             self.toggle_mini_mode(ctx);
         }
         if focus_search && !self.settings.mini_mode {
+            self.show_settings = false;
             self.active_tab = AppTab::Tasks;
+            self.show_search = true;
             self.search_focus_requested = true;
         }
 
@@ -760,6 +1050,18 @@ impl eframe::App for TodoApp {
         if let Some(ref toast) = self.toast {
             if Instant::now() >= toast.expires_at {
                 self.toast = None;
+            }
+        }
+
+        // Auto-sync on startup or after debounced task changes
+        if self.auto_sync_startup_pending {
+            self.auto_sync_startup_pending = false;
+            self.trigger_sync(ctx);
+        }
+        if let Some(due_at) = self.auto_sync_due_at {
+            if Instant::now() >= due_at && !self.sync_in_flight {
+                self.auto_sync_due_at = None;
+                self.trigger_sync(ctx);
             }
         }
 
@@ -821,7 +1123,7 @@ impl eframe::App for TodoApp {
                             ui.horizontal(|ui| {
                                 ui.label(semibold_text(&toast.message, 12.5, Color32::WHITE));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if let Some((idx, restored)) = toast.undo_task {
+                                    if let Some((idx, mut restored)) = toast.undo_task {
                                         let undo_btn = egui::Button::new(semibold_text(
                                             "Undo",
                                             12.5,
@@ -835,8 +1137,19 @@ impl eframe::App for TodoApp {
                                             .on_hover_cursor(CursorIcon::PointingHand)
                                             .clicked()
                                         {
+                                            restored.updated_at = now_epoch_ms();
+                                            let rid = restored.id;
                                             let at = idx.min(self.tasks.len());
                                             self.tasks.insert(at, restored);
+                                            self.settings.sync.clear_deletion(rid);
+                                            save_settings_to_disk(
+                                                &self.settings_path,
+                                                &self.settings,
+                                            );
+                                            if let Ok(mut st) = self.shared.lock() {
+                                                st.settings_snapshot.sync.deleted_tombstones =
+                                                    self.settings.sync.deleted_tombstones.clone();
+                                            }
                                             self.persist_tasks();
                                             self.toast = None;
                                         }
@@ -995,8 +1308,19 @@ impl eframe::App for TodoApp {
                 ui.add_space(10.0);
 
                 if self.show_settings {
-                    self.render_settings_card(ui, ctx, &p);
-                    ui.add_space(10.0);
+                    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                        self.show_settings = false;
+                        self.pending_import = None;
+                        return;
+                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt("settings_page_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.render_settings_card(ui, ctx, &p);
+                            ui.add_space(16.0);
+                        });
+                    return;
                 }
 
                 // Workspace tabs: Tasks | Ongoing + right-aligned Add Task (+) icon button
@@ -1015,7 +1339,9 @@ impl eframe::App for TodoApp {
                                     (AppTab::Tasks, "Tasks".to_string()),
                                     (
                                         AppTab::CurrentTask,
-                                        if has_current {
+                                        if self.timer_running {
+                                            format!("Ongoing · {}", self.timer_display_text())
+                                        } else if has_current {
                                             "Ongoing •".to_string()
                                         } else {
                                             "Ongoing".to_string()
@@ -1053,36 +1379,25 @@ impl eframe::App for TodoApp {
                         });
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let (fab_r, fab_resp) =
-                            ui.allocate_exact_size(Vec2::splat(32.0), Sense::click());
-                        let fab_bg = if self.show_composer {
-                            p.primary_container
-                        } else if fab_resp.hovered() {
-                            p.primary.gamma_multiply(0.9)
+                        ui.spacing_mut().item_spacing.x = 6.0;
+
+                        let add_lbl = if self.show_composer {
+                            "Close"
                         } else {
-                            p.primary
+                            "Add task"
                         };
-                        let fab_fg = if self.show_composer {
-                            p.on_primary_container
+                        let (add_bg, add_fg) = if self.show_composer {
+                            (p.primary_container, p.on_primary_container)
                         } else {
-                            p.on_primary
+                            (p.primary, p.on_primary)
                         };
-                        ui.painter().circle_filled(fab_r.center(), 16.0, fab_bg);
-                        if self.show_composer {
-                            paint_icon(ui.painter(), Icon::Close, fab_r.center(), fab_fg, fab_bg);
-                        } else {
-                            let c = fab_r.center();
-                            let s = Stroke::new(2.2_f32, fab_fg);
-                            ui.painter().line_segment(
-                                [Pos2::new(c.x - 6.0, c.y), Pos2::new(c.x + 6.0, c.y)],
-                                s,
-                            );
-                            ui.painter().line_segment(
-                                [Pos2::new(c.x, c.y - 6.0), Pos2::new(c.x, c.y + 6.0)],
-                                s,
-                            );
-                        }
-                        if fab_resp
+                        let add_btn = egui::Button::new(semibold_text(add_lbl, 12.2, add_fg))
+                            .fill(add_bg)
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(14))
+                            .min_size(Vec2::new(76.0, 30.0));
+                        if ui
+                            .add(add_btn)
                             .on_hover_cursor(CursorIcon::PointingHand)
                             .on_hover_text(if self.show_composer {
                                 "Close add task menu (Esc)"
@@ -1098,6 +1413,32 @@ impl eframe::App for TodoApp {
                             } else {
                                 self.input_error = None;
                                 self.picker.open = false;
+                            }
+                        }
+
+                        if self.active_tab == AppTab::Tasks {
+                            let search_active = self.show_search
+                                || !self.search_query.is_empty()
+                                || self.sort_order != SortOrder::Manual;
+                            if icon_button(
+                                ui,
+                                Icon::Search,
+                                30.0,
+                                if search_active {
+                                    p.primary
+                                } else {
+                                    p.on_surface_variant
+                                },
+                                p.surface_container,
+                                p.surface,
+                                "Search & sort (Ctrl+K)",
+                            )
+                            .clicked()
+                            {
+                                self.show_search = !self.show_search;
+                                if self.show_search {
+                                    self.search_focus_requested = true;
+                                }
                             }
                         }
                     });
@@ -1134,80 +1475,91 @@ impl eframe::App for TodoApp {
                     }
                 }
 
-                // Search + Sort row
-                ui.horizontal(|ui| {
-                    let sort_w = 108.0_f32;
-                    let search_w = (ui.available_width() - sort_w - 8.0).max(120.0);
+                // Search + Sort row (shown when Search icon is opened or Ctrl+K)
+                if self.show_search {
+                    if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                        self.show_search = false;
+                    } else {
+                        ui.horizontal(|ui| {
+                            let sort_w = 108.0_f32;
+                            let search_w = (ui.available_width() - sort_w - 8.0).max(120.0);
 
-                    Frame::NONE
-                        .fill(p.surface_container_lowest)
-                        .corner_radius(CornerRadius::same(14))
-                        .stroke(Stroke::new(1.0_f32, p.outline_variant))
-                        .inner_margin(Margin::symmetric(10, 5))
-                        .show(ui, |ui| {
-                            ui.set_width((search_w - 20.0).max(80.0));
-                            ui.horizontal(|ui| {
-                                let (ic_rect, _) =
-                                    ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                                paint_icon(
-                                    ui.painter(),
-                                    Icon::Search,
-                                    ic_rect.center(),
-                                    p.muted,
-                                    p.surface_container_lowest,
-                                );
-                                let clear_space = if self.search_query.is_empty() {
-                                    0.0
-                                } else {
-                                    24.0
-                                };
-                                let search_resp = ui.add(
-                                    egui::TextEdit::singleline(&mut self.search_query)
-                                        .hint_text(
-                                            RichText::new("Search tasks... (Ctrl+K)")
-                                                .color(p.muted),
-                                        )
-                                        .font(FontId::new(13.0, FontFamily::Proportional))
-                                        .desired_width((ui.available_width() - clear_space).max(60.0))
-                                        .frame(false),
-                                );
-                                if self.search_focus_requested {
-                                    self.search_focus_requested = false;
-                                    search_resp.request_focus();
-                                }
-                                if !self.search_query.is_empty()
-                                    && icon_button(
-                                        ui,
-                                        Icon::Close,
-                                        20.0,
-                                        p.muted,
-                                        p.surface_container,
-                                        p.surface_container_lowest,
-                                        "Clear search",
-                                    )
-                                    .clicked()
-                                {
-                                    self.search_query.clear();
-                                }
-                            });
+                            Frame::NONE
+                                .fill(p.surface_container_lowest)
+                                .corner_radius(CornerRadius::same(14))
+                                .stroke(Stroke::new(1.0_f32, p.outline_variant))
+                                .inner_margin(Margin::symmetric(10, 5))
+                                .show(ui, |ui| {
+                                    ui.set_width((search_w - 20.0).max(80.0));
+                                    ui.horizontal(|ui| {
+                                        let (ic_rect, _) =
+                                            ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                                        paint_icon(
+                                            ui.painter(),
+                                            Icon::Search,
+                                            ic_rect.center(),
+                                            p.muted,
+                                            p.surface_container_lowest,
+                                        );
+                                        let clear_space = if self.search_query.is_empty() {
+                                            0.0
+                                        } else {
+                                            24.0
+                                        };
+                                        let search_resp = ui.add(
+                                            egui::TextEdit::singleline(&mut self.search_query)
+                                                .hint_text(
+                                                    RichText::new("Search tasks... (Ctrl+K)")
+                                                        .color(p.muted),
+                                                )
+                                                .font(FontId::new(13.0, FontFamily::Proportional))
+                                                .desired_width(
+                                                    (ui.available_width() - clear_space).max(60.0),
+                                                )
+                                                .frame(false),
+                                        );
+                                        if self.search_focus_requested {
+                                            self.search_focus_requested = false;
+                                            search_resp.request_focus();
+                                        }
+                                        if !self.search_query.is_empty()
+                                            && icon_button(
+                                                ui,
+                                                Icon::Close,
+                                                20.0,
+                                                p.muted,
+                                                p.surface_container,
+                                                p.surface_container_lowest,
+                                                "Clear search",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.search_query.clear();
+                                        }
+                                    });
+                                });
+
+                            egui::ComboBox::from_id_salt("sort_order")
+                                .width(sort_w)
+                                .selected_text(semibold_text(
+                                    self.sort_order.label(),
+                                    12.0,
+                                    p.on_surface,
+                                ))
+                                .show_ui(ui, |ui| {
+                                    for opt in [
+                                        SortOrder::Manual,
+                                        SortOrder::DueSoon,
+                                        SortOrder::PriorityHigh,
+                                        SortOrder::Newest,
+                                    ] {
+                                        ui.selectable_value(&mut self.sort_order, opt, opt.label());
+                                    }
+                                });
                         });
-
-                    egui::ComboBox::from_id_salt("sort_order")
-                        .width(sort_w)
-                        .selected_text(semibold_text(self.sort_order.label(), 12.0, p.on_surface))
-                        .show_ui(ui, |ui| {
-                            for opt in [
-                                SortOrder::Manual,
-                                SortOrder::DueSoon,
-                                SortOrder::PriorityHigh,
-                                SortOrder::Newest,
-                            ] {
-                                ui.selectable_value(&mut self.sort_order, opt, opt.label());
-                            }
-                        });
-                });
-
-                ui.add_space(8.0);
+                        ui.add_space(8.0);
+                    }
+                }
                 let show_tag_chips = has_tags && !self.settings.custom_tags.is_empty();
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(4.0, 5.0);
@@ -1481,291 +1833,593 @@ impl TodoApp {
 
 impl TodoApp {
     fn render_settings_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: &M3Palette) {
-        Frame::NONE
-            .fill(p.surface_container_lowest)
-            .corner_radius(CornerRadius::same(18))
-            .stroke(Stroke::new(1.0_f32, p.outline_variant))
-            .shadow(p.card_shadow(false))
-            .inner_margin(Margin::symmetric(14, 12))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(semibold_text("Settings", 14.0, p.on_surface));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if icon_button(
-                            ui,
-                            Icon::Close,
-                            24.0,
-                            p.muted,
-                            p.surface_container,
-                            p.surface_container_lowest,
-                            "Close settings",
-                        )
-                        .clicked()
-                        {
-                            self.show_settings = false;
-                            self.pending_import = None;
-                        }
-                    });
-                });
+        // Page Header
+        ui.horizontal(|ui| {
+            if tiny_chip(
+                ui,
+                "← Back",
+                p.surface_container_low,
+                p.on_surface_variant,
+                Stroke::new(1.0_f32, p.outline_variant),
+            )
+            .clicked()
+            {
+                self.show_settings = false;
+                self.pending_import = None;
+            }
+            ui.add_space(4.0);
+            ui.label(bold_text("Settings", 19.0, p.on_surface));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                pill_badge(ui, "v0.8.0", p.surface_container, p.on_surface_variant);
+            });
+        });
+        ui.add_space(10.0);
 
-                ui.add_space(6.0);
-                // Accent color swatches + Font size slider
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Accent").size(12.0).color(p.on_surface_variant));
-                    for accent in AccentColor::ALL {
-                        let color = M3Palette::accent_swatch(accent);
-                        let selected = self.settings.accent == accent;
-                        let (rect, resp) =
-                            ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
-                        if selected {
-                            ui.painter().circle_stroke(
-                                rect.center(),
-                                10.5,
-                                Stroke::new(2.0_f32, p.on_surface),
-                            );
-                        }
-                        ui.painter()
-                            .circle_filled(rect.center(), if selected { 7.5 } else { 8.5 }, color);
-                        if resp
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(accent.label())
-                            .clicked()
-                        {
-                            self.update_settings(ctx, |s| s.accent = accent);
-                        }
-                    }
-
-                    ui.add_space(8.0);
-                    ui.label(RichText::new("Text").size(12.0).color(p.on_surface_variant));
-                    let mut fs = self.settings.font_scale;
-                    if ui
-                        .add(egui::Slider::new(&mut fs, 0.85..=1.25).fixed_decimals(2).suffix("x"))
-                        .changed()
-                    {
-                        self.update_settings(ctx, |s| s.font_scale = fs);
-                    }
+        let card_frame = |ui: &mut egui::Ui, title: &str, body: &mut dyn FnMut(&mut egui::Ui)| {
+            Frame::NONE
+                .fill(p.surface_container_lowest)
+                .corner_radius(CornerRadius::same(16))
+                .stroke(Stroke::new(1.0_f32, p.outline_variant))
+                .shadow(p.card_shadow(false))
+                .inner_margin(Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(semibold_text(title, 13.0, p.on_surface));
+                    ui.add_space(7.0);
+                    body(ui);
                 });
+            ui.add_space(9.0);
+        };
 
-                ui.add_space(5.0);
-                ui.horizontal_wrapped(|ui| {
-                    let mut startup = self.autostart_enabled;
-                    if ui.checkbox(&mut startup, "Launch at startup").changed() {
-                        let start_min = self.settings.start_minimized;
-                        self.sync_autostart(startup, start_min);
+        // 1. Appearance
+        card_frame(ui, "Appearance", &mut |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Accent").size(12.0).color(p.on_surface_variant));
+                for accent in AccentColor::ALL {
+                    let color = M3Palette::accent_swatch(accent);
+                    let selected = self.settings.accent == accent;
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+                    if selected {
+                        ui.painter().circle_stroke(
+                            rect.center(),
+                            10.5,
+                            Stroke::new(2.0_f32, p.on_surface),
+                        );
                     }
-                    let mut start_min = self.settings.start_minimized;
-                    if ui.checkbox(&mut start_min, "Start minimized").changed() {
-                        self.update_settings(ctx, |s| s.start_minimized = start_min);
-                        if self.autostart_enabled {
-                            self.sync_autostart(true, start_min);
-                        }
-                    }
-                    let mut close_tray = self.settings.close_to_tray;
-                    if ui.checkbox(&mut close_tray, "Close to tray").changed() {
-                        self.update_settings(ctx, |s| s.close_to_tray = close_tray);
-                    }
-                    let mut compact = self.settings.compact_mode;
-                    if ui.checkbox(&mut compact, "Compact").changed() {
-                        self.update_settings(ctx, |s| s.compact_mode = compact);
-                    }
-                });
-
-                // Notifications & Morning digest
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    let mut notif = self.settings.notifications_enabled;
-                    if ui.checkbox(&mut notif, "Notifications").changed() {
-                        self.update_settings(ctx, |s| s.notifications_enabled = notif);
-                    }
-                    let mut digest = self.settings.morning_digest_enabled;
-                    if ui.checkbox(&mut digest, "Morning digest").changed() {
-                        self.update_settings(ctx, |s| s.morning_digest_enabled = digest);
-                    }
-                    if self.settings.morning_digest_enabled {
-                        let mut hr = self.settings.morning_digest_hour;
-                        if ui
-                            .add(egui::DragValue::new(&mut hr).range(0..=23).suffix(":00"))
-                            .changed()
-                        {
-                            self.update_settings(ctx, |s| s.morning_digest_hour = hr);
-                        }
-                    }
-                });
-
-                // Custom Tags manager
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Tags:").size(12.0).color(p.on_surface_variant));
-                    let mut remove_tag: Option<usize> = None;
-                    for (i, tag) in self.settings.custom_tags.iter().enumerate() {
-                        let (bg, fg) = p.tag_colors_by_index(tag.color_index);
-                        if tiny_chip(ui, &format!("{} ×", tag.name), bg, fg, Stroke::NONE)
-                            .on_hover_text("Remove tag")
-                            .clicked()
-                        {
-                            remove_tag = Some(i);
-                        }
-                    }
-                    if let Some(i) = remove_tag {
-                        let removed_name = self.settings.custom_tags[i].name.clone();
-                        self.update_settings(ctx, |s| {
-                            s.custom_tags.remove(i);
-                        });
-                        if self
-                            .category_filter
-                            .as_deref()
-                            .is_some_and(|c| c.eq_ignore_ascii_case(&removed_name))
-                        {
-                            self.category_filter = None;
-                        }
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.add_sized(
-                        [120.0, 22.0],
-                        egui::TextEdit::singleline(&mut self.new_tag_name)
-                            .hint_text("New tag name")
-                            .font(FontId::new(11.5, FontFamily::Proportional)),
+                    ui.painter().circle_filled(
+                        rect.center(),
+                        if selected { 7.5 } else { 8.5 },
+                        color,
                     );
-                    for ci in 0..6u8 {
-                        let c = M3Palette::tag_swatch(ci);
-                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
-                        if self.new_tag_color == ci {
-                            ui.painter().circle_stroke(
-                                r.center(),
-                                8.0,
-                                Stroke::new(1.5_f32, p.on_surface),
-                            );
-                        }
-                        ui.painter().circle_filled(r.center(), 6.0, c);
-                        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                            self.new_tag_color = ci;
-                        }
+                    if resp
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(accent.label())
+                        .clicked()
+                    {
+                        self.update_settings(ctx, |s| s.accent = accent);
                     }
-                    if assist_chip(ui, "Add tag", p).clicked() {
-                        let name = self.new_tag_name.trim().to_string();
-                        if !name.is_empty()
-                            && !self
-                                .settings
-                                .custom_tags
-                                .iter()
-                                .any(|t| t.name.eq_ignore_ascii_case(&name))
-                        {
-                            let ci = self.new_tag_color;
-                            self.update_settings(ctx, |s| {
-                                s.custom_tags.push(CustomTag {
-                                    name,
-                                    color_index: ci,
-                                });
-                            });
-                            self.new_tag_name.clear();
-                            self.new_tag_color = (self.new_tag_color + 1) % 6;
-                        }
-                    }
-                });
-
-                // Backup Export / Import + Test Notification
-                ui.add_space(7.0);
-                ui.horizontal_wrapped(|ui| {
-                    if assist_chip(ui, "Test notification", p).clicked() {
-                        send_notification("Tasks", "Meow! Branded cat notifications work!");
-                        self.show_toast("Test notification sent", None);
-                    }
-                    if assist_chip(ui, "Export backup", p).clicked() {
-                        match export_backup(&self.tasks) {
-                            Ok(path) => {
-                                let name = path
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or("backup.json");
-                                let folder = path
-                                    .parent()
-                                    .and_then(|d| d.file_name())
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or("folder");
-                                self.show_toast(format!("Exported to {folder}: {name}"), None);
-                            }
-                            Err(err) => {
-                                self.show_toast(format!("Export failed: {err}"), None);
-                            }
-                        }
-                    }
-                    if assist_chip(ui, "Import backup", p).clicked() {
-                        match find_latest_backup() {
-                            Some(path) => match import_backup_file(&path) {
-                                Ok(loaded) => self.pending_import = Some((path, loaded)),
-                                Err(err) => self.show_toast(err, None),
-                            },
-                            None => self.show_toast("No tasks-backup-*.json found", None),
-                        }
-                    }
-                    ui.label(RichText::new("v0.7.0").size(11.0).color(p.muted));
-                });
-
-                if let Some((ref path, ref imported)) = self.pending_import.clone() {
-                    let fname = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("backup.json");
-                    ui.add_space(6.0);
-                    Frame::NONE
-                        .fill(p.primary_container)
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::symmetric(10, 6))
-                        .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(semibold_text(
-                                    &format!("Found {fname} ({} tasks):", imported.len()),
-                                    11.5,
-                                    p.on_primary_container,
-                                ));
-                                if tiny_chip(ui, "Merge", p.primary, p.on_primary, Stroke::NONE)
-                                    .clicked()
-                                {
-                                    let existing_ids: HashSet<u128> =
-                                        self.tasks.iter().map(|t| t.id).collect();
-                                    let mut added = 0;
-                                    for t in imported {
-                                        if !existing_ids.contains(&t.id) {
-                                            self.tasks.push(t.clone());
-                                            added += 1;
-                                        }
-                                    }
-                                    self.persist_tasks();
-                                    self.pending_import = None;
-                                    self.show_toast(format!("Merged {added} new tasks"), None);
-                                }
-                                if tiny_chip(
-                                    ui,
-                                    "Replace",
-                                    p.error_container,
-                                    p.on_error_container,
-                                    Stroke::NONE,
-                                )
-                                .clicked()
-                                {
-                                    let count = imported.len();
-                                    self.tasks = imported.clone();
-                                    self.persist_tasks();
-                                    self.pending_import = None;
-                                    self.show_toast(format!("Restored {count} tasks"), None);
-                                }
-                                if tiny_chip(
-                                    ui,
-                                    "Cancel",
-                                    Color32::TRANSPARENT,
-                                    p.on_primary_container,
-                                    Stroke::NONE,
-                                )
-                                .clicked()
-                                {
-                                    self.pending_import = None;
-                                }
-                            });
-                        });
                 }
             });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Text size").size(12.0).color(p.on_surface_variant));
+                let mut fs = self.settings.font_scale;
+                if ui
+                    .add(
+                        egui::Slider::new(&mut fs, 0.85..=1.25)
+                            .fixed_decimals(2)
+                            .suffix("x"),
+                    )
+                    .changed()
+                {
+                    self.update_settings(ctx, |s| s.font_scale = fs);
+                }
+                let mut compact = self.settings.compact_mode;
+                if ui.checkbox(&mut compact, "Compact list").changed() {
+                    self.update_settings(ctx, |s| s.compact_mode = compact);
+                }
+            });
+        });
+
+        // 2. Behavior & Notifications
+        card_frame(ui, "Behavior & Notifications", &mut |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let mut startup = self.autostart_enabled;
+                if ui.checkbox(&mut startup, "Launch at startup").changed() {
+                    let start_min = self.settings.start_minimized;
+                    self.sync_autostart(startup, start_min);
+                }
+                let mut start_min = self.settings.start_minimized;
+                if ui.checkbox(&mut start_min, "Start minimized").changed() {
+                    self.update_settings(ctx, |s| s.start_minimized = start_min);
+                    if self.autostart_enabled {
+                        self.sync_autostart(true, start_min);
+                    }
+                }
+                let mut close_tray = self.settings.close_to_tray;
+                if ui.checkbox(&mut close_tray, "Close to tray").changed() {
+                    self.update_settings(ctx, |s| s.close_to_tray = close_tray);
+                }
+            });
+            ui.add_space(5.0);
+            ui.horizontal_wrapped(|ui| {
+                let mut notif = self.settings.notifications_enabled;
+                if ui.checkbox(&mut notif, "Notifications").changed() {
+                    self.update_settings(ctx, |s| s.notifications_enabled = notif);
+                }
+                let mut digest = self.settings.morning_digest_enabled;
+                if ui.checkbox(&mut digest, "Morning digest").changed() {
+                    self.update_settings(ctx, |s| s.morning_digest_enabled = digest);
+                }
+                if self.settings.morning_digest_enabled {
+                    let mut hr = self.settings.morning_digest_hour;
+                    if ui
+                        .add(egui::DragValue::new(&mut hr).range(0..=23).suffix(":00"))
+                        .changed()
+                    {
+                        self.update_settings(ctx, |s| s.morning_digest_hour = hr);
+                    }
+                }
+                if assist_chip(ui, "Test notification", p).clicked() {
+                    send_notification("Tasks", "Meow! Branded cat notifications work!");
+                    self.show_toast("Test notification sent", None);
+                }
+            });
+        });
+
+        // 3. Custom Tags
+        card_frame(ui, "Custom tags", &mut |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let mut remove_tag: Option<usize> = None;
+                for (i, tag) in self.settings.custom_tags.iter().enumerate() {
+                    let (bg, fg) = p.tag_colors_by_index(tag.color_index);
+                    if tiny_chip(ui, &format!("{} ×", tag.name), bg, fg, Stroke::NONE)
+                        .on_hover_text("Remove tag")
+                        .clicked()
+                    {
+                        remove_tag = Some(i);
+                    }
+                }
+                if let Some(i) = remove_tag {
+                    let removed_name = self.settings.custom_tags[i].name.clone();
+                    self.update_settings(ctx, |s| {
+                        s.custom_tags.remove(i);
+                    });
+                    if self
+                        .category_filter
+                        .as_deref()
+                        .is_some_and(|c| c.eq_ignore_ascii_case(&removed_name))
+                    {
+                        self.category_filter = None;
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add_sized(
+                    [150.0, 24.0],
+                    egui::TextEdit::singleline(&mut self.new_tag_name)
+                        .hint_text("New tag name")
+                        .font(FontId::new(12.0, FontFamily::Proportional)),
+                );
+                for ci in 0..6u8 {
+                    let c = M3Palette::tag_swatch(ci);
+                    let (r, resp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                    if self.new_tag_color == ci {
+                        ui.painter().circle_stroke(
+                            r.center(),
+                            8.5,
+                            Stroke::new(1.6_f32, p.on_surface),
+                        );
+                    }
+                    ui.painter().circle_filled(r.center(), 6.2, c);
+                    if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                        self.new_tag_color = ci;
+                    }
+                }
+                if assist_chip(ui, "Add tag", p).clicked() {
+                    let name = self.new_tag_name.trim().to_string();
+                    if !name.is_empty()
+                        && !self
+                            .settings
+                            .custom_tags
+                            .iter()
+                            .any(|t| t.name.eq_ignore_ascii_case(&name))
+                    {
+                        let ci = self.new_tag_color;
+                        self.update_settings(ctx, |s| {
+                            s.custom_tags.push(CustomTag {
+                                name,
+                                color_index: ci,
+                            });
+                        });
+                        self.new_tag_name.clear();
+                        self.new_tag_color = (self.new_tag_color + 1) % 6;
+                    }
+                }
+            });
+        });
+
+        // 4. Sync (PC ↔ Phone)
+        card_frame(ui, "Sync (PC ↔ Phone)", &mut |ui| {
+            if let Some(ref ts) = self.settings.sync.last_sync_at {
+                ui.label(
+                    RichText::new(format!("Last synced: {ts}"))
+                        .size(11.0)
+                        .color(p.muted),
+                );
+                ui.add_space(4.0);
+            }
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                for m in SyncMethod::ALL {
+                    let selected = self.settings.sync.method.effective() == m;
+                    if tiny_chip(
+                        ui,
+                        m.label(),
+                        if selected {
+                            p.primary
+                        } else {
+                            p.surface_container_low
+                        },
+                        if selected {
+                            p.on_primary
+                        } else {
+                            p.on_surface_variant
+                        },
+                        if selected {
+                            Stroke::NONE
+                        } else {
+                            Stroke::new(1.0_f32, p.outline_variant)
+                        },
+                    )
+                    .clicked()
+                    {
+                        self.update_settings(ctx, |s| s.sync.method = m);
+                        if m == SyncMethod::LocalWifi {
+                            self.cached_local_ip = detect_local_ip();
+                        }
+                    }
+                }
+            });
+
+            ui.add_space(8.0);
+            match self.settings.sync.method.effective() {
+                SyncMethod::None | SyncMethod::Other => {
+                    ui.label(
+                        RichText::new(
+                            "Manual mode — use Export / Import backup below, or pick a sync method above.",
+                        )
+                        .size(11.5)
+                        .color(p.muted),
+                    );
+                }
+                SyncMethod::LocalWifi => {
+                    let pairing_code = format!(
+                        "tasks-sync://{}:{}?pin={}",
+                        self.cached_local_ip,
+                        self.settings.sync.wifi_port,
+                        self.settings.sync.wifi_pin
+                    );
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            let mut srv_on = self.wifi_server.is_some();
+                            if ui
+                                .checkbox(&mut srv_on, "Run Local Wi-Fi sync server")
+                                .changed()
+                            {
+                                self.set_wifi_server_enabled(ctx, srv_on);
+                            }
+                            let url_str = format!(
+                                "http://{}:{}",
+                                self.cached_local_ip, self.settings.sync.wifi_port
+                            );
+                            ui.label(
+                                RichText::new(format!("Address: {url_str}"))
+                                    .size(11.5)
+                                    .color(p.on_surface),
+                            );
+                            ui.label(
+                                RichText::new(format!("PIN: {}", self.settings.sync.wifi_pin))
+                                    .size(11.5)
+                                    .color(p.on_surface),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if tiny_chip(
+                                    ui,
+                                    "Copy code",
+                                    p.primary_container,
+                                    p.on_primary_container,
+                                    Stroke::NONE,
+                                )
+                                .on_hover_text("Copy tasks-sync:// pairing code for Android")
+                                .clicked()
+                                {
+                                    ctx.copy_text(pairing_code.clone());
+                                    self.show_toast("Copied pairing code", None);
+                                }
+                                if tiny_chip(
+                                    ui,
+                                    "Copy URL",
+                                    p.surface_container_lowest,
+                                    p.primary,
+                                    Stroke::new(1.0_f32, p.outline_variant),
+                                )
+                                .clicked()
+                                {
+                                    ctx.copy_text(url_str);
+                                    self.show_toast("Copied Wi-Fi address", None);
+                                }
+                                if tiny_chip(
+                                    ui,
+                                    "New PIN",
+                                    p.surface_container,
+                                    p.on_surface_variant,
+                                    Stroke::NONE,
+                                )
+                                .clicked()
+                                {
+                                    let seed =
+                                        (now_epoch_ms().unsigned_abs() ^ 0x5A3C) % 900_000
+                                            + 100_000;
+                                    let new_pin = format!("{seed:06}");
+                                    self.update_settings(ctx, |s| s.sync.wifi_pin = new_pin);
+                                }
+                            });
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            paint_qr_code(ui, &pairing_code, 98.0);
+                        });
+                    });
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(
+                            "Same Wi-Fi required. Syncs tasks, tags, streak, notes, links & images.",
+                        )
+                        .size(11.0)
+                        .color(p.muted),
+                    );
+                }
+                SyncMethod::SharedFolder => {
+                    ui.label(
+                        RichText::new("Syncthing / Google Drive / OneDrive folder:")
+                            .size(11.5)
+                            .color(p.on_surface_variant),
+                    );
+                    let mut folder = self.settings.sync.shared_folder.clone();
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut folder)
+                                .hint_text(r"C:\Users\you\Syncthing\Tasks")
+                                .desired_width(ui.available_width() - 6.0)
+                                .font(FontId::new(12.0, FontFamily::Proportional)),
+                        )
+                        .changed()
+                    {
+                        self.update_settings(ctx, |s| s.sync.shared_folder = folder);
+                    }
+                    ui.add_space(5.0);
+                    let lbl = if self.sync_in_flight {
+                        "Syncing..."
+                    } else {
+                        "Sync folder now"
+                    };
+                    if assist_chip(ui, lbl, p).clicked() {
+                        self.trigger_sync(ctx);
+                    }
+                }
+                SyncMethod::GitHubGist => {
+                    ui.label(
+                        RichText::new("GitHub Token (gist scope):")
+                            .size(11.5)
+                            .color(p.on_surface_variant),
+                    );
+                    let mut tok = self.settings.sync.github_token.clone();
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut tok)
+                                .password(true)
+                                .hint_text("ghp_...")
+                                .desired_width(ui.available_width() - 6.0)
+                                .font(FontId::new(12.0, FontFamily::Proportional)),
+                        )
+                        .changed()
+                    {
+                        self.update_settings(ctx, |s| s.sync.github_token = tok);
+                    }
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Gist ID (leave blank to auto-create private Gist):")
+                            .size(11.5)
+                            .color(p.on_surface_variant),
+                    );
+                    let mut gid = self.settings.sync.github_gist_id.clone();
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut gid)
+                                .hint_text("Auto-created on first sync")
+                                .desired_width(ui.available_width() - 6.0)
+                                .font(FontId::new(12.0, FontFamily::Proportional)),
+                        )
+                        .changed()
+                    {
+                        self.update_settings(ctx, |s| s.sync.github_gist_id = gid);
+                    }
+                    ui.add_space(5.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let lbl = if self.sync_in_flight {
+                            "Syncing..."
+                        } else {
+                            "Sync GitHub now"
+                        };
+                        if assist_chip(ui, lbl, p).clicked() {
+                            self.trigger_sync(ctx);
+                        }
+                        if !self.settings.sync.github_gist_id.trim().is_empty()
+                            && tiny_chip(
+                                ui,
+                                "Copy Gist ID",
+                                p.surface_container_lowest,
+                                p.primary,
+                                Stroke::new(1.0_f32, p.outline_variant),
+                            )
+                            .clicked()
+                        {
+                            ctx.copy_text(self.settings.sync.github_gist_id.trim().to_string());
+                            self.show_toast("Copied Gist ID", None);
+                        }
+                    });
+                }
+            }
+
+            if matches!(
+                self.settings.sync.method.effective(),
+                SyncMethod::SharedFolder | SyncMethod::GitHubGist
+            ) {
+                ui.add_space(4.0);
+                let mut auto_s = self.settings.sync.auto_sync;
+                if ui
+                    .checkbox(&mut auto_s, "Auto-sync on startup and after edits")
+                    .changed()
+                {
+                    self.update_settings(ctx, |s| s.sync.auto_sync = auto_s);
+                }
+            }
+
+            if !self.sync_status.is_empty() {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(&self.sync_status)
+                        .size(11.5)
+                        .color(if self.sync_status.to_lowercase().contains("error") {
+                            p.error
+                        } else {
+                            p.on_surface_variant
+                        }),
+                );
+            }
+        });
+
+        // 5. Backup & Storage
+        card_frame(ui, "Backup & Storage", &mut |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if assist_chip(ui, "Export backup", p).clicked() {
+                    match export_backup(&self.tasks) {
+                        Ok(path) => {
+                            let name = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("backup.json");
+                            let folder = path
+                                .parent()
+                                .and_then(|d| d.file_name())
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("folder");
+                            self.show_toast(format!("Exported to {folder}: {name}"), None);
+                        }
+                        Err(err) => {
+                            self.show_toast(format!("Export failed: {err}"), None);
+                        }
+                    }
+                }
+                if assist_chip(ui, "Import backup", p).clicked() {
+                    match find_latest_backup() {
+                        Some(path) => match import_backup_file(&path) {
+                            Ok(loaded) => self.pending_import = Some((path, loaded)),
+                            Err(err) => self.show_toast(err, None),
+                        },
+                        None => self.show_toast("No tasks-backup-*.json found", None),
+                    }
+                }
+                if tiny_chip(
+                    ui,
+                    "Clean unused images",
+                    p.surface_container_low,
+                    p.on_surface_variant,
+                    Stroke::new(1.0_f32, p.outline_variant),
+                )
+                .clicked()
+                {
+                    let removed = cleanup_orphaned_attachments(&self.tasks);
+                    if removed > 0 {
+                        self.show_toast(
+                            format!(
+                                "Removed {removed} unused image{}",
+                                if removed == 1 { "" } else { "s" }
+                            ),
+                            None,
+                        );
+                    } else {
+                        self.show_toast("All attachments are in use", None);
+                    }
+                }
+            });
+
+            if let Some((ref path, ref imported)) = self.pending_import.clone() {
+                let fname = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("backup.json");
+                ui.add_space(7.0);
+                Frame::NONE
+                    .fill(p.primary_container)
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(semibold_text(
+                                &format!("Found {fname} ({} tasks):", imported.len()),
+                                11.5,
+                                p.on_primary_container,
+                            ));
+                            if tiny_chip(ui, "Merge", p.primary, p.on_primary, Stroke::NONE)
+                                .clicked()
+                            {
+                                let existing_ids: HashSet<u128> =
+                                    self.tasks.iter().map(|t| t.id).collect();
+                                let mut added = 0;
+                                for t in imported {
+                                    if !existing_ids.contains(&t.id) {
+                                        self.tasks.push(t.clone());
+                                        added += 1;
+                                    }
+                                }
+                                self.persist_tasks();
+                                self.pending_import = None;
+                                self.show_toast(format!("Merged {added} new tasks"), None);
+                            }
+                            if tiny_chip(
+                                ui,
+                                "Replace",
+                                p.error_container,
+                                p.on_error_container,
+                                Stroke::NONE,
+                            )
+                            .clicked()
+                            {
+                                let count = imported.len();
+                                self.tasks = imported.clone();
+                                self.persist_tasks();
+                                self.pending_import = None;
+                                self.show_toast(format!("Restored {count} tasks"), None);
+                            }
+                            if tiny_chip(
+                                ui,
+                                "Cancel",
+                                Color32::TRANSPARENT,
+                                p.on_primary_container,
+                                Stroke::NONE,
+                            )
+                            .clicked()
+                            {
+                                self.pending_import = None;
+                            }
+                        });
+                    });
+            }
+        });
     }
 
     fn render_composer_card(&mut self, ui: &mut egui::Ui, now: NaiveDateTime, p: &M3Palette) {
@@ -2809,6 +3463,7 @@ impl TodoApp {
             if let Some(t) = self.tasks.iter_mut().find(|t| t.id == tid) {
                 if let Some(s) = t.subtasks.iter_mut().find(|s| s.id == sid) {
                     s.completed = sc;
+                    t.updated_at = now_epoch_ms();
                 }
             }
             self.persist_tasks();
@@ -2816,6 +3471,7 @@ impl TodoApp {
         if let Some((tid, sid)) = subtask_delete {
             if let Some(t) = self.tasks.iter_mut().find(|t| t.id == tid) {
                 t.subtasks.retain(|s| s.id != sid);
+                t.updated_at = now_epoch_ms();
             }
             self.persist_tasks();
         }
@@ -2826,6 +3482,7 @@ impl TodoApp {
                     text,
                     completed: false,
                 });
+                t.updated_at = now_epoch_ms();
             }
             self.subtask_draft.clear();
             self.persist_tasks();
@@ -2841,6 +3498,7 @@ impl TodoApp {
                         .to_string(),
                 );
                 t.notified = false;
+                t.updated_at = now_epoch_ms();
                 self.persist_tasks();
             }
         }
@@ -2945,6 +3603,12 @@ impl TodoApp {
         if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::S)) {
             self.flush_notepad_save();
             self.show_toast("Notes saved", None);
+        }
+
+        // Ctrl+V attaches an image from clipboard directly into this Ongoing notepad
+        let mut paste_image_req = false;
+        if ctx.input(|i| i.modifiers.ctrl && i.key_pressed(Key::V)) {
+            paste_image_req = true;
         }
 
         let Some(task) = self.tasks.iter().find(|t| t.id == id).cloned() else {
@@ -3229,7 +3893,141 @@ impl TodoApp {
                             );
                         });
 
-                        ui.add_space(14.0);
+                        ui.add_space(12.0);
+
+                        // Focus Timer / Stopwatch strip
+                        let timer_is_this_task = self.timer_task_id == Some(id);
+                        let clock_str = if timer_is_this_task {
+                            self.timer_display_text()
+                        } else {
+                            match self.timer_countdown_secs {
+                                Some(target) => format!("{:02}:00", target / 60),
+                                None => "00:00".to_string(),
+                            }
+                        };
+                        let running_here = self.timer_running && timer_is_this_task;
+                        let done_here = self.timer_done && timer_is_this_task;
+                        Frame::NONE
+                            .fill(if done_here {
+                                p.success_container
+                            } else {
+                                p.surface_container_low
+                            })
+                            .corner_radius(CornerRadius::same(13))
+                            .stroke(Stroke::new(
+                                1.0_f32,
+                                if running_here {
+                                    p.primary
+                                } else if done_here {
+                                    p.success
+                                } else {
+                                    p.outline_variant
+                                },
+                            ))
+                            .inner_margin(Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+                                    ui.label(
+                                        RichText::new(clock_str)
+                                            .font(FontId::new(19.0, FontFamily::Monospace))
+                                            .strong()
+                                            .color(if done_here {
+                                                p.success
+                                            } else if running_here {
+                                                p.primary
+                                            } else {
+                                                p.on_surface
+                                            }),
+                                    );
+
+                                    if tiny_chip(
+                                        ui,
+                                        if running_here { "Pause" } else { "Start" },
+                                        if running_here {
+                                            p.primary_container
+                                        } else {
+                                            p.primary
+                                        },
+                                        if running_here {
+                                            p.on_primary_container
+                                        } else {
+                                            p.on_primary
+                                        },
+                                        Stroke::NONE,
+                                    )
+                                    .clicked()
+                                    {
+                                        if !timer_is_this_task {
+                                            self.timer_task_id = Some(id);
+                                            self.timer_elapsed_secs = 0.0;
+                                            self.timer_done = false;
+                                        } else if self.timer_done {
+                                            self.timer_elapsed_secs = 0.0;
+                                            self.timer_done = false;
+                                        }
+                                        self.timer_running = !self.timer_running;
+                                        self.timer_last_tick = if self.timer_running {
+                                            Some(Instant::now())
+                                        } else {
+                                            None
+                                        };
+                                    }
+
+                                    if tiny_chip(
+                                        ui,
+                                        "Reset",
+                                        p.surface_container_lowest,
+                                        p.on_surface_variant,
+                                        Stroke::new(1.0_f32, p.outline_variant),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.timer_running = false;
+                                        self.timer_last_tick = None;
+                                        self.timer_elapsed_secs = 0.0;
+                                        self.timer_done = false;
+                                        self.timer_task_id = Some(id);
+                                    }
+
+                                    ui.add_space(2.0);
+                                    for (lbl, target_opt) in [
+                                        ("Stopwatch", None),
+                                        ("15m", Some(15 * 60)),
+                                        ("25m", Some(25 * 60)),
+                                        ("45m", Some(45 * 60)),
+                                    ] {
+                                        let sel = self.timer_countdown_secs == target_opt;
+                                        if tiny_chip(
+                                            ui,
+                                            lbl,
+                                            if sel {
+                                                p.primary_container
+                                            } else {
+                                                p.surface_container_lowest
+                                            },
+                                            if sel {
+                                                p.on_primary_container
+                                            } else {
+                                                p.muted
+                                            },
+                                            Stroke::NONE,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.timer_countdown_secs = target_opt;
+                                            self.timer_running = false;
+                                            self.timer_last_tick = None;
+                                            self.timer_elapsed_secs = 0.0;
+                                            self.timer_done = false;
+                                            self.timer_task_id = Some(id);
+                                        }
+                                    }
+                                });
+                            });
+
+                        ui.add_space(12.0);
 
                         // Notepad toolbar: + Image | + Link / YouTube | auto-save status & word count
                         ui.horizontal_wrapped(|ui| {
@@ -3260,6 +4058,73 @@ impl TodoApp {
                             {
                                 self.show_add_link = !self.show_add_link;
                                 self.new_link_error = None;
+                            }
+                            if tiny_chip(
+                                ui,
+                                "Paste img",
+                                p.surface_container,
+                                p.on_surface_variant,
+                                Stroke::NONE,
+                            )
+                            .on_hover_text("Paste screenshot from clipboard (Ctrl+V)")
+                            .clicked()
+                            {
+                                paste_image_req = true;
+                            }
+                            for (lbl, token, wrap_bold, tip) in [
+                                ("B", "**", true, "Bold selection (or insert **bold**)"),
+                                ("•", "- ", false, "Insert bullet item at cursor"),
+                                ("☐", "- [ ] ", false, "Insert checklist item at cursor"),
+                                ("H", "# ", false, "Insert heading at cursor"),
+                            ] {
+                                if !self.notepad_preview
+                                    && tiny_chip(
+                                        ui,
+                                        lbl,
+                                        p.surface_container_lowest,
+                                        p.on_surface_variant,
+                                        Stroke::new(1.0_f32, p.outline_variant),
+                                    )
+                                    .on_hover_text(tip)
+                                    .clicked()
+                                {
+                                    let new_range = apply_format_at_cursor(
+                                        &mut self.notepad_text,
+                                        self.notepad_cursor,
+                                        token,
+                                        wrap_bold,
+                                    );
+                                    self.notepad_cursor = Some(new_range);
+                                    self.notepad_pending_cursor = Some(new_range);
+                                    self.notepad_dirty_at = Some(Instant::now());
+                                }
+                            }
+
+                            // Write | Preview toggle pill
+                            let preview_lbl = if self.notepad_preview {
+                                "Write"
+                            } else {
+                                "Preview"
+                            };
+                            if tiny_chip(
+                                ui,
+                                preview_lbl,
+                                if self.notepad_preview {
+                                    p.primary
+                                } else {
+                                    p.surface_container_lowest
+                                },
+                                if self.notepad_preview {
+                                    p.on_primary
+                                } else {
+                                    p.primary
+                                },
+                                Stroke::new(1.0_f32, p.outline_variant),
+                            )
+                            .on_hover_text("Toggle rendered Markdown preview with clickable checkboxes")
+                            .clicked()
+                            {
+                                self.notepad_preview = !self.notepad_preview;
                             }
 
                             let save_status = if self.notepad_dirty_at.is_some() {
@@ -3384,7 +4249,7 @@ impl TodoApp {
                                 });
                         }
 
-                        // Distraction-free Notepad writing area
+                        // Distraction-free Notepad writing area (or live Markdown Preview)
                         ui.add_space(8.0);
                         Frame::NONE
                             .fill(if p.dark {
@@ -3397,12 +4262,35 @@ impl TodoApp {
                             .inner_margin(Margin::same(14))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                let note_resp = ui.add(
-                                    egui::TextEdit::multiline(&mut self.notepad_text)
-                                        .id_source(("ongoing_notepad_editor", id))
+                                if self.notepad_preview {
+                                    if render_markdown_preview(
+                                        ui,
+                                        &mut self.notepad_text,
+                                        self.settings.font_scale,
+                                        p,
+                                    ) {
+                                        self.notepad_dirty_at =
+                                            Some(Instant::now() - Duration::from_secs(1));
+                                    }
+                                } else {
+                                    let editor_id = egui::Id::new(("ongoing_notepad_editor", id));
+                                    if let Some((ps, pe)) = self.notepad_pending_cursor.take() {
+                                        let mut state = egui::TextEdit::load_state(ctx, editor_id)
+                                            .unwrap_or_default();
+                                        state.cursor.set_char_range(Some(
+                                            egui::text::CCursorRange::two(
+                                                egui::text::CCursor::new(ps),
+                                                egui::text::CCursor::new(pe),
+                                            ),
+                                        ));
+                                        state.store(ctx, editor_id);
+                                        ctx.memory_mut(|m| m.request_focus(editor_id));
+                                    }
+                                    let output = egui::TextEdit::multiline(&mut self.notepad_text)
+                                        .id(editor_id)
                                         .hint_text(
                                             RichText::new(
-                                                "Start writing notes, drafts, or ideas...\nTip: Paste any URL or YouTube link here to embed it below, or drag & drop an image onto this page.",
+                                                "Start writing notes, drafts, or ideas...\nTip: Paste any URL or YouTube link here to embed it below, or press Ctrl+V / drag & drop an image.",
                                             )
                                             .color(p.muted),
                                         )
@@ -3412,14 +4300,21 @@ impl TodoApp {
                                         ))
                                         .desired_rows(9)
                                         .desired_width(ui.available_width())
-                                        .frame(false),
-                                );
-                                if note_resp.changed() {
-                                    self.notepad_dirty_at = Some(Instant::now());
-                                }
-                                if note_resp.lost_focus() && self.notepad_dirty_at.is_some() {
-                                    self.notepad_dirty_at =
-                                        Some(Instant::now() - Duration::from_secs(1));
+                                        .frame(false)
+                                        .show(ui);
+                                    if let Some(cr) = output.cursor_range {
+                                        self.notepad_cursor =
+                                            Some((cr.primary.ccursor.index, cr.secondary.ccursor.index));
+                                    }
+                                    if output.response.changed() {
+                                        self.notepad_dirty_at = Some(Instant::now());
+                                    }
+                                    if output.response.lost_focus()
+                                        && self.notepad_dirty_at.is_some()
+                                    {
+                                        self.notepad_dirty_at =
+                                            Some(Instant::now() - Duration::from_secs(1));
+                                    }
                                 }
                             });
 
@@ -3706,9 +4601,34 @@ impl TodoApp {
                 self.attach_image_from_path(id, &chosen);
             }
         }
+        if paste_image_req {
+            if let Ok(mut cb) = arboard::Clipboard::new() {
+                if let Ok(img) = cb.get_image() {
+                    let img_id = next_id();
+                    match save_rgba_image_into_attachments(
+                        img.width,
+                        img.height,
+                        img.bytes.as_ref(),
+                        id,
+                        img_id,
+                    ) {
+                        Ok(saved) => {
+                            if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+                                t.images.push(saved);
+                                t.updated_at = now_epoch_ms();
+                            }
+                            self.persist_tasks();
+                            self.show_toast("Pasted image attached", None);
+                        }
+                        Err(err) => self.show_toast(err, None),
+                    }
+                }
+            }
+        }
         if let Some((img_id, file)) = remove_image_req {
             if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
                 t.images.retain(|im| im.id != img_id);
+                t.updated_at = now_epoch_ms();
             }
             self.notepad_assets.evict_image(&file);
             delete_attachment_file(&file);
@@ -3724,6 +4644,7 @@ impl TodoApp {
                             url,
                             title: raw_title.trim().to_string(),
                         });
+                        t.updated_at = now_epoch_ms();
                     }
                     self.new_link_url.clear();
                     self.new_link_title.clear();
@@ -3741,6 +4662,7 @@ impl TodoApp {
         if let Some(link_id) = remove_link_req {
             if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
                 t.links.retain(|l| l.id != link_id);
+                t.updated_at = now_epoch_ms();
             }
             self.persist_tasks();
             self.show_toast("Link removed", None);
@@ -3763,6 +4685,7 @@ impl TodoApp {
             if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
                 if let Some(s) = t.subtasks.iter_mut().find(|s| s.id == sid) {
                     s.completed = sc;
+                    t.updated_at = now_epoch_ms();
                 }
             }
             self.persist_tasks();
@@ -3770,6 +4693,7 @@ impl TodoApp {
         if let Some(sid) = subtask_delete {
             if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
                 t.subtasks.retain(|s| s.id != sid);
+                t.updated_at = now_epoch_ms();
             }
             self.persist_tasks();
         }
@@ -3780,6 +4704,7 @@ impl TodoApp {
                     text,
                     completed: false,
                 });
+                t.updated_at = now_epoch_ms();
             }
             self.current_subtask_draft.clear();
             self.persist_tasks();
@@ -3795,6 +4720,7 @@ impl TodoApp {
                         .to_string(),
                 );
                 t.notified = false;
+                t.updated_at = now_epoch_ms();
                 self.persist_tasks();
             }
         }
@@ -3839,9 +4765,13 @@ impl TodoApp {
             task.category = self.editing_category.clone();
             task.recurrence = self.editing_recurrence;
             task.notes = self.editing_notes.trim().to_string();
+            task.updated_at = now_epoch_ms();
             if self.current_task_id == Some(id) {
                 self.notepad_text = task.notes.clone();
                 self.notepad_dirty_at = None;
+        self.notepad_preview = false;
+        self.notepad_cursor = None;
+        self.notepad_pending_cursor = None;
             }
         }
 
@@ -4554,6 +5484,7 @@ fn spawn_recurrence_if_needed(task: &Task, now: NaiveDateTime) -> Option<(Task, 
                 .collect(),
             images: Vec::new(),
             links: Vec::new(),
+            updated_at: now_epoch_ms(),
         },
         msg,
     ))
