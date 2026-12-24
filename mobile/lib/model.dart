@@ -675,6 +675,26 @@ bool isSafeAttachmentName(String name) =>
     name.length <= 180 &&
     RegExp(r'^[A-Za-z0-9\-_.]+$').hasMatch(name);
 
+bool isAllowedImageFilename(String name) {
+  if (!isSafeAttachmentName(name)) return false;
+  final dot = name.lastIndexOf('.');
+  if (dot < 0 || dot == name.length - 1) return false;
+  final ext = name.substring(dot + 1).toLowerCase();
+  return const ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'].contains(ext);
+}
+
+bool isValidGistId(String id) =>
+    id.isNotEmpty && id.length <= 64 && RegExp(r'^[0-9a-fA-F]+$').hasMatch(id);
+
+bool isSafeWebUrl(String url) {
+  final t = url.trim();
+  if (t.isEmpty || t.contains(RegExp(r'[\s\x00-\x1f\x7f]'))) return false;
+  if (!t.startsWith('https://') && !t.startsWith('http://')) return false;
+  final rest = t.replaceFirst(RegExp(r'^https?://'), '');
+  final host = rest.split(RegExp(r'[/?#]')).first;
+  return host.isNotEmpty && host.contains('.') && !host.contains('@');
+}
+
 /// Removes unreferenced files in `attachments/` older than 10 seconds.
 Future<int> cleanupOrphanedAttachments(String dataDir, List<Task> tasks) async {
   if (dataDir.isEmpty) return 0;
@@ -870,15 +890,12 @@ String formatFriendlyDue(String dueStr, DateTime now) {
 
 String? normalizeUrl(String raw) {
   final t = raw.trim();
-  if (t.isEmpty || t.contains(RegExp(r'\s'))) return null;
+  if (t.isEmpty || t.contains(RegExp(r'[\s\x00-\x1f\x7f]'))) return null;
   final candidate = (t.startsWith('https://') || t.startsWith('http://'))
       ? t
-      : (t.contains('.') ? 'https://$t' : '');
+      : (t.contains('.') && !t.contains(':') ? 'https://$t' : '');
   if (candidate.isEmpty) return null;
-  final rest = candidate.replaceFirst(RegExp(r'^https?://'), '');
-  final host = rest.split(RegExp(r'[/?#]')).first;
-  if (host.isEmpty || !host.contains('.')) return null;
-  return candidate;
+  return isSafeWebUrl(candidate) ? candidate : null;
 }
 
 String urlDomain(String url) {

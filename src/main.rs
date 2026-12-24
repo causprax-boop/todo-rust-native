@@ -22,11 +22,12 @@ use icons::{
 use model::{
     cleanup_orphaned_attachments, copy_image_into_attachments, days_in_month,
     delete_attachment_file, export_backup, extract_urls_from_text, extract_youtube_id,
-    find_latest_backup, format_friendly_due, get_attachments_dir, get_data_dir, import_backup_file,
-    is_task_overdue, load_settings, load_tasks, normalize_url, now_epoch_ms, parse_optional_due,
-    preset_today_18, preset_tomorrow_9, save_rgba_image_into_attachments, save_settings_to_disk,
-    save_tasks_to_disk, AccentColor, CustomTag, Filter, Priority, Recurrence, SortOrder, Subtask,
-    SyncMethod, Task, TaskLink, UiSettings, APP_NAME, DATE_FORMAT, DUE_FORMAT,
+    find_latest_backup, format_friendly_due, generate_wifi_pin, get_attachments_dir, get_data_dir,
+    import_backup_file, is_allowed_image_filename, is_safe_web_url, is_task_overdue,
+    load_settings, load_tasks, normalize_url, now_epoch_ms, parse_optional_due, preset_today_18,
+    preset_tomorrow_9, save_rgba_image_into_attachments, save_settings_to_disk, save_tasks_to_disk,
+    AccentColor, CustomTag, Filter, Priority, Recurrence, SortOrder, Subtask, SyncMethod, Task,
+    TaskLink, UiSettings, APP_NAME, DATE_FORMAT, DUE_FORMAT,
 };
 use nlp::extract_natural_due;
 use notepad::{
@@ -2161,10 +2162,7 @@ impl TodoApp {
                                 )
                                 .clicked()
                                 {
-                                    let seed =
-                                        (now_epoch_ms().unsigned_abs() ^ 0x5A3C) % 900_000
-                                            + 100_000;
-                                    let new_pin = format!("{seed:06}");
+                                    let new_pin = generate_wifi_pin();
                                     self.update_settings(ctx, |s| s.sync.wifi_pin = new_pin);
                                 }
                             });
@@ -4431,7 +4429,9 @@ impl TodoApp {
                                                 )
                                                 .on_hover_cursor(CursorIcon::PointingHand)
                                                 .on_hover_text("Click to open full image");
-                                            if resp.clicked() {
+                                            if resp.clicked()
+                                                && is_allowed_image_filename(&img.file)
+                                            {
                                                 open_target_req =
                                                     Some(full_path.to_string_lossy().to_string());
                                             }
@@ -4478,6 +4478,7 @@ impl TodoApp {
                                                         Stroke::new(1.0_f32, p.outline_variant),
                                                     )
                                                     .clicked()
+                                                        && is_allowed_image_filename(&img.file)
                                                     {
                                                         open_target_req = Some(
                                                             full_path
@@ -4668,7 +4669,23 @@ impl TodoApp {
             self.show_toast("Link removed", None);
         }
         if let Some(target) = open_target_req {
-            win_util::open_url_or_file(&target);
+            if is_safe_web_url(&target) {
+                win_util::open_url_or_file(&target);
+            } else {
+                let att_canon = std::fs::canonicalize(get_attachments_dir()).ok();
+                let tgt_canon = std::fs::canonicalize(&target).ok();
+                let file_ok = PathBuf::from(&target)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(is_allowed_image_filename);
+                if file_ok {
+                    if let (Some(base), Some(full)) = (att_canon, tgt_canon) {
+                        if full.starts_with(&base) {
+                            win_util::open_url_or_file(&full.to_string_lossy());
+                        }
+                    }
+                }
+            }
         }
         if let Some(text) = copy_text_req {
             ctx.copy_text(text);

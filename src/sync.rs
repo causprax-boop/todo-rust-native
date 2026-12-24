@@ -4,18 +4,19 @@
 //! 3. Private GitHub Gist sync (via Windows built-in `curl.exe` with stdin config)
 
 use crate::model::{
-    get_attachments_dir, is_safe_attachment_name, merge_sync_metadata, merge_sync_payloads,
-    now_epoch_ms, parse_sync_payload, save_settings_to_disk, save_tasks_to_disk, CustomTag,
-    DeletedTask, SyncConfig, SyncMethod, SyncPayload, Task,
+    get_attachments_dir, get_data_dir, is_allowed_image_filename, is_valid_gist_id,
+    merge_sync_metadata, merge_sync_payloads, now_epoch_ms, parse_sync_payload,
+    save_settings_to_disk, save_tasks_to_disk, CustomTag, DeletedTask, SyncConfig, SyncMethod,
+    SyncPayload, Task,
 };
 use crate::SharedState;
 use chrono::Local;
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Vec2};
 use qrcode::{Color as QrColor, QrCode};
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, TcpListener, TcpStream, UdpSocket};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -23,12 +24,54 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_HTTP_BODY: usize = 22 * 1024 * 1024;
+const MAX_FAILED_PIN_ATTEMPTS: u32 = 5;
+const PIN_LOCKOUT_SECS: u64 = 60;
 const GIST_FILENAME: &str = "tasks-sync.json";
+
+type AuthRateMap = Arc<Mutex<HashMap<IpAddr, (u32, Instant)>>>;
+
+struct TempFileGuard(PathBuf);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn check_rate_limited(map: &AuthRateMap, ip: IpAddr) -> bool {
+    let Ok(mut guard) = map.lock() else {
+        return false;
+    };
+    let now = Instant::now();
+    guard.retain(|_, (_, first)| now.duration_since(*first).as_secs() < PIN_LOCKOUT_SECS);
+    if let Some((fails, first)) = guard.get(&ip) {
+        return *fails >= MAX_FAILED_PIN_ATTEMPTS
+            && now.duration_since(*first).as_secs() < PIN_LOCKOUT_SECS;
+    }
+    false
+}
+
+fn record_auth_failure(map: &AuthRateMap, ip: IpAddr) {
+    if let Ok(mut guard) = map.lock() {
+        let now = Instant::now();
+        let entry = guard.entry(ip).or_insert((0, now));
+        if now.duration_since(entry.1).as_secs() >= PIN_LOCKOUT_SECS {
+            *entry = (1, now);
+        } else {
+            entry.0 = entry.0.saturating_add(1);
+        }
+    }
+}
+
+fn clear_auth_failures(map: &AuthRateMap, ip: IpAddr) {
+    if let Ok(mut guard) = map.lock() {
+        guard.remove(&ip);
+    }
+}
 
 #[derive(Clone)]
 pub struct SyncOutcome {
@@ -111,14 +154,16 @@ impl WifiSyncServer {
         let _ = listener.set_nonblocking(true);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
+        let rate_map: AuthRateMap = Arc::new(Mutex::new(HashMap::new()));
 
         thread::spawn(move || {
             while !stop_bg.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((stream, _)) => {
+                    Ok((stream, addr)) => {
                         let shared_c = Arc::clone(&shared);
                         let ctx_c = ctx.clone();
-                        thread::spawn(move || handle_http_client(stream, shared_c, ctx_c));
+                        let rate_c = Arc::clone(&rate_map);
+                        thread::spawn(move || handle_http_client(stream, addr.ip(), rate_c, shared_c, ctx_c));
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(80));
@@ -217,7 +262,7 @@ fn find_double_crlf(data: &[u8]) -> Option<usize> {
 
 fn write_http_response(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
     let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(head.as_bytes());
@@ -239,10 +284,24 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
     ab.iter().zip(bb.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-fn handle_http_client(mut stream: TcpStream, shared: Arc<Mutex<SharedState>>, ctx: egui::Context) {
+fn handle_http_client(
+    mut stream: TcpStream,
+    peer_ip: IpAddr,
+    rate_map: AuthRateMap,
+    shared: Arc<Mutex<SharedState>>,
+    ctx: egui::Context,
+) {
     let Some((method, raw_path, headers, body)) = read_http_request(&mut stream) else {
         return;
     };
+    if raw_path.contains('\0') {
+        write_json(
+            &mut stream,
+            "400 Bad Request",
+            &serde_json::json!({ "error": "Invalid path" }),
+        );
+        return;
+    }
     let path = raw_path.split('?').next().unwrap_or(&raw_path);
 
     if method == "GET" && path == "/api/ping" {
@@ -254,12 +313,30 @@ fn handle_http_client(mut stream: TcpStream, shared: Arc<Mutex<SharedState>>, ct
         return;
     }
 
+    if check_rate_limited(&rate_map, peer_ip) {
+        write_json(
+            &mut stream,
+            "429 Too Many Requests",
+            &serde_json::json!({ "error": "Too many failed PIN attempts. Wait 60s." }),
+        );
+        return;
+    }
+
     let expected_pin = shared
         .lock()
-        .map(|s| s.settings_snapshot.sync.wifi_pin.clone())
+        .map(|s| s.settings_snapshot.sync.wifi_pin.trim().to_string())
         .unwrap_or_default();
+    if expected_pin.is_empty() {
+        write_json(
+            &mut stream,
+            "403 Forbidden",
+            &serde_json::json!({ "error": "Server PIN is not configured" }),
+        );
+        return;
+    }
     let provided_pin = headers.get("x-tasks-pin").map(String::as_str).unwrap_or("");
-    if !expected_pin.is_empty() && !constant_time_eq(expected_pin.trim(), provided_pin.trim()) {
+    if !constant_time_eq(&expected_pin, provided_pin.trim()) {
+        record_auth_failure(&rate_map, peer_ip);
         write_json(
             &mut stream,
             "401 Unauthorized",
@@ -267,6 +344,7 @@ fn handle_http_client(mut stream: TcpStream, shared: Arc<Mutex<SharedState>>, ct
         );
         return;
     }
+    clear_auth_failures(&rate_map, peer_ip);
 
     if method == "GET" && path == "/api/tasks" {
         let payload = if let Ok(s) = shared.lock() {
@@ -356,11 +434,11 @@ fn handle_http_client(mut stream: TcpStream, shared: Arc<Mutex<SharedState>>, ct
     }
 
     if let Some(file_name) = path.strip_prefix("/api/attachments/") {
-        if !is_safe_attachment_name(file_name) {
+        if !is_allowed_image_filename(file_name) {
             write_json(
                 &mut stream,
                 "400 Bad Request",
-                &serde_json::json!({ "error": "Invalid filename" }),
+                &serde_json::json!({ "error": "Invalid image filename" }),
             );
             return;
         }
@@ -526,13 +604,16 @@ fn sync_attachment_dirs(a: &Path, b: &Path) -> usize {
         if let Ok(entries) = fs::read_dir(src_dir) {
             for entry in entries.flatten() {
                 let p = entry.path();
-                if !p.is_file() {
+                let Ok(meta) = fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if !meta.file_type().is_file() || meta.len() > MAX_HTTP_BODY as u64 {
                     continue;
                 }
                 let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
-                if !is_safe_attachment_name(name) {
+                if !is_allowed_image_filename(name) {
                     continue;
                 }
                 let dst = dst_dir.join(name);
@@ -545,9 +626,16 @@ fn sync_attachment_dirs(a: &Path, b: &Path) -> usize {
     count
 }
 
+fn is_safe_header_token(token: &str) -> bool {
+    !token.is_empty()
+        && !token
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '"' || c == '\\')
+}
+
 fn run_curl_with_config(config_lines: &str, body_file: Option<&Path>) -> Result<String, String> {
     let mut cmd = Command::new("curl.exe");
-    cmd.args(["-sS", "--max-time", "20", "-K", "-"])
+    cmd.args(["-sS", "--proto", "=https", "--max-time", "20", "-K", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -583,7 +671,13 @@ fn sync_github_gist(cfg: &SyncConfig, local: &SyncLocalSnapshot) -> Result<SyncO
     if token.is_empty() {
         return Err("Paste a GitHub Personal Access Token (gist scope)".to_string());
     }
+    if !is_safe_header_token(token) {
+        return Err("Invalid characters in GitHub token".to_string());
+    }
     let gist_id = cfg.github_gist_id.trim().to_string();
+    if !gist_id.is_empty() && !is_valid_gist_id(&gist_id) {
+        return Err("Invalid Gist ID (must be hexadecimal)".to_string());
+    }
 
     let mut remote = SyncPayload::default();
     if !gist_id.is_empty() {
@@ -624,12 +718,24 @@ fn sync_github_gist(cfg: &SyncConfig, local: &SyncLocalSnapshot) -> Result<SyncO
         })
     };
 
-    let tmp_path = std::env::temp_dir().join("tasks_gist_body.json");
-    fs::write(
-        &tmp_path,
-        serde_json::to_vec(&body_json).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
+    let data_dir = get_data_dir();
+    let _ = fs::create_dir_all(&data_dir);
+    let tmp_name = format!(
+        ".tasks_gist_{}_{}.tmp",
+        std::process::id(),
+        now_epoch_ms().unsigned_abs()
+    );
+    let tmp_path = data_dir.join(tmp_name);
+    let mut tmp_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| format!("Temp file error: {e}"))?;
+    let _guard = TempFileGuard(tmp_path.clone());
+    tmp_file
+        .write_all(&serde_json::to_vec(&body_json).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    drop(tmp_file);
 
     let (url, method) = if gist_id.is_empty() {
         ("https://api.github.com/gists".to_string(), "POST")
@@ -644,9 +750,7 @@ fn sync_github_gist(cfg: &SyncConfig, local: &SyncLocalSnapshot) -> Result<SyncO
          header = \"User-Agent: Tasks-Rust-App\"\n\
          header = \"Authorization: Bearer {token}\"\n"
     );
-    let resp = run_curl_with_config(&config, Some(&tmp_path));
-    let _ = fs::remove_file(&tmp_path);
-    let resp_str = resp?;
+    let resp_str = run_curl_with_config(&config, Some(&tmp_path))?;
 
     let val: serde_json::Value =
         serde_json::from_str(&resp_str).map_err(|e| format!("GitHub response error: {e}"))?;

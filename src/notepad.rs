@@ -1,4 +1,6 @@
-use crate::model::{get_attachments_dir, get_cache_dir, url_domain};
+use crate::model::{
+    get_attachments_dir, get_cache_dir, is_allowed_image_filename, is_valid_yt_id, url_domain,
+};
 use crate::theme::{semibold_text, M3Palette};
 use crate::win_util;
 use eframe::egui::{
@@ -49,6 +51,9 @@ impl NotepadAssets {
     }
 
     pub fn get_image_texture(&mut self, ctx: &egui::Context, file: &str) -> Option<TextureHandle> {
+        if !is_allowed_image_filename(file) {
+            return None;
+        }
         let key = format!("img:{file}");
         if let Some(entry) = self.textures.get(&key) {
             return entry.clone();
@@ -64,6 +69,9 @@ impl NotepadAssets {
         ctx: &egui::Context,
         video_id: &str,
     ) -> Option<TextureHandle> {
+        if !is_valid_yt_id(video_id) {
+            return None;
+        }
         let key = format!("yt:{video_id}");
         if let Some(entry) = self.textures.get(&key) {
             return entry.clone();

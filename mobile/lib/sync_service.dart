@@ -52,12 +52,20 @@ class SyncService {
     if (host.endsWith('/')) host = host.substring(0, host.length - 1);
 
     final pin = cfg.wifiPin.trim();
+    if (pin.isEmpty) {
+      throw Exception('Enter the pairing PIN from PC Settings → Sync');
+    }
     final client = HttpClient()..connectionTimeout = Duration(seconds: 8);
     try {
-      final syncUri = Uri.parse('$host/api/sync');
+      final syncUri = Uri.tryParse('$host/api/sync');
+      if (syncUri == null ||
+          (syncUri.scheme != 'http' && syncUri.scheme != 'https') ||
+          syncUri.host.isEmpty) {
+        throw Exception('Invalid PC address (use IP:port)');
+      }
       final req = await client.postUrl(syncUri);
       req.headers.set('Content-Type', 'application/json; charset=utf-8');
-      if (pin.isNotEmpty) req.headers.set('X-Tasks-Pin', pin);
+      req.headers.set('X-Tasks-Pin', pin);
 
       final outPayload = SyncPayload(
         version: 1,
@@ -88,26 +96,40 @@ class SyncService {
 
         for (final t in merged.tasks) {
           for (final img in t.images) {
-            if (!isSafeAttachmentName(img.file)) continue;
+            if (!isAllowedImageFilename(img.file)) continue;
             final localFile = File('${attDir.path}/${img.file}');
             final imgUri = Uri.parse('$host/api/attachments/${img.file}');
             if (await localFile.exists()) {
               try {
                 final uReq = await client.putUrl(imgUri);
-                if (pin.isNotEmpty) uReq.headers.set('X-Tasks-Pin', pin);
-                uReq.add(await localFile.readAsBytes());
+                uReq.headers.set('X-Tasks-Pin', pin);
+                final bytes = await localFile.readAsBytes();
+                if (bytes.length > 20 * 1024 * 1024) continue;
+                uReq.add(bytes);
                 final uResp = await uReq.close();
                 await uResp.drain();
               } catch (_) {}
             } else {
               try {
                 final dReq = await client.getUrl(imgUri);
-                if (pin.isNotEmpty) dReq.headers.set('X-Tasks-Pin', pin);
+                dReq.headers.set('X-Tasks-Pin', pin);
                 final dResp = await dReq.close();
                 if (dResp.statusCode == 200) {
-                  final sink = localFile.openWrite();
-                  await dResp.pipe(sink);
-                  syncedImgs++;
+                  final builder = BytesBuilder(copy: false);
+                  var total = 0;
+                  var tooLarge = false;
+                  await for (final chunk in dResp) {
+                    total += chunk.length;
+                    if (total > 20 * 1024 * 1024) {
+                      tooLarge = true;
+                      break;
+                    }
+                    builder.add(chunk);
+                  }
+                  if (!tooLarge) {
+                    await localFile.writeAsBytes(builder.takeBytes());
+                    syncedImgs++;
+                  }
                 } else {
                   await dResp.drain();
                 }
@@ -154,7 +176,13 @@ class SyncService {
     if (token.isEmpty) {
       throw Exception('Paste a GitHub Personal Access Token (gist scope)');
     }
+    if (token.contains(RegExp(r'[\s\x00-\x1f\x7f]'))) {
+      throw Exception('Invalid characters in GitHub token');
+    }
     final gistId = cfg.githubGistId.trim();
+    if (gistId.isNotEmpty && !isValidGistId(gistId)) {
+      throw Exception('Invalid Gist ID (must be hexadecimal)');
+    }
     final client = HttpClient()..connectionTimeout = Duration(seconds: 12);
 
     try {

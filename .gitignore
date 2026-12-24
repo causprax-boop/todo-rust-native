@@ -5,3 +5,16 @@
 *.log
 .DS_Store
 Thumbs.db
+
+# Secrets, signing keys, and local user data
+.env
+.env.*
+*.pem
+*.key
+*.jks
+*.keystore
+key.properties
+tasks.json
+settings.json
+tasks-backup*.json
+.tasks_gist_*.tmp

@@ -273,13 +273,32 @@ pub struct SyncConfig {
     pub last_sync_at: Option<String>,
 }
 
-fn generate_default_pin() -> String {
-    let seed = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(123456);
-    let pin = ((seed ^ (seed >> 17)) % 900_000) + 100_000;
-    format!("{pin:06}")
+pub fn generate_wifi_pin() -> String {
+    let mut bytes = [0u8; 8];
+    #[cfg(windows)]
+    let ok = {
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn SystemFunction036(buf: *mut u8, len: u32) -> u8;
+        }
+        unsafe { SystemFunction036(bytes.as_mut_ptr(), bytes.len() as u32) != 0 }
+    };
+    #[cfg(not(windows))]
+    let ok = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut bytes))
+        .is_ok();
+
+    let raw = if ok {
+        u64::from_le_bytes(bytes)
+    } else {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9_7F4A_7C15);
+        nanos ^ ((std::process::id() as u64).rotate_left(17))
+    };
+    let pin = (raw % 90_000_000) + 10_000_000;
+    format!("{pin:08}")
 }
 
 impl Default for SyncConfig {
@@ -289,7 +308,7 @@ impl Default for SyncConfig {
             auto_sync: false,
             wifi_server_enabled: false,
             wifi_port: DEFAULT_SYNC_PORT,
-            wifi_pin: generate_default_pin(),
+            wifi_pin: generate_wifi_pin(),
             shared_folder: String::new(),
             github_token: String::new(),
             github_gist_id: String::new(),
@@ -498,6 +517,36 @@ pub fn is_safe_attachment_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+}
+
+pub fn is_allowed_image_filename(name: &str) -> bool {
+    if !is_safe_attachment_name(name) {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.rsplit_once('.').map(|(_, ext)| ext),
+        Some("png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp")
+    )
+}
+
+pub fn is_valid_gist_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn is_safe_web_url(url: &str) -> bool {
+    let t = url.trim();
+    if t.is_empty() || t.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Some(rest) = t
+        .strip_prefix("https://")
+        .or_else(|| t.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !host.is_empty() && host.contains('.') && !host.contains('@')
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -886,24 +935,17 @@ pub fn cleanup_orphaned_attachments(tasks: &[Task]) -> usize {
 
 pub fn normalize_url(raw: &str) -> Option<String> {
     let t = raw.trim();
-    if t.is_empty() || t.chars().any(|c| c.is_whitespace()) {
+    if t.is_empty() || t.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return None;
     }
     let candidate = if t.starts_with("https://") || t.starts_with("http://") {
         t.to_string()
-    } else if t.contains('.') {
+    } else if t.contains('.') && !t.contains(':') {
         format!("https://{t}")
     } else {
         return None;
     };
-    let rest = candidate
-        .strip_prefix("https://")
-        .or_else(|| candidate.strip_prefix("http://"))?;
-    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if host.is_empty() || !host.contains('.') {
-        return None;
-    }
-    Some(candidate)
+    is_safe_web_url(&candidate).then_some(candidate)
 }
 
 pub fn url_domain(url: &str) -> String {
@@ -918,7 +960,7 @@ pub fn url_domain(url: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn is_valid_yt_id(s: &str) -> bool {
+pub fn is_valid_yt_id(s: &str) -> bool {
     s.len() == 11
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
@@ -1119,5 +1161,30 @@ mod tests {
         assert!(is_safe_attachment_name("123-456.png"));
         assert!(!is_safe_attachment_name("../secret.txt"));
         assert!(!is_safe_attachment_name("sub/a.png"));
+    }
+
+    #[test]
+    fn security_validators_block_unsafe_inputs() {
+        assert!(is_allowed_image_filename("task-1.png"));
+        assert!(is_allowed_image_filename("photo.JPEG"));
+        assert!(!is_allowed_image_filename("payload.exe"));
+        assert!(!is_allowed_image_filename("../evil.png"));
+        assert!(!is_allowed_image_filename("noext"));
+
+        assert!(is_safe_web_url("https://youtu.be/dQw4w9WgXcQ"));
+        assert!(is_safe_web_url("http://example.com/page"));
+        assert!(!is_safe_web_url("file:///C:/Windows/System32/cmd.exe"));
+        assert!(!is_safe_web_url("javascript:alert(1)"));
+        assert!(!is_safe_web_url("https://user@evil.com/x"));
+        assert!(!is_safe_web_url("https://example.com/\r\nbad"));
+        assert_eq!(normalize_url("file:///etc/passwd"), None);
+
+        assert!(is_valid_gist_id("0123456789abcdefABCDEF"));
+        assert!(!is_valid_gist_id("abc/../../user"));
+        assert!(!is_valid_gist_id("abc\" \noutput=/tmp/x"));
+
+        let pin = generate_wifi_pin();
+        assert_eq!(pin.len(), 8);
+        assert!(pin.bytes().all(|b| b.is_ascii_digit()));
     }
 }

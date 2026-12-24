@@ -113,9 +113,15 @@ class MainActivity : FlutterActivity() {
                     result.success(true)
                 }
                 "openUrl" -> {
-                    val url = call.argument<String>("url") ?: ""
+                    val url = (call.argument<String>("url") ?: "").trim()
                     try {
-                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
+                        val parsed = Uri.parse(url)
+                        val scheme = parsed.scheme?.toLowerCase(Locale.ROOT) ?: ""
+                        if (scheme != "https" && scheme != "http") {
+                            result.success(false)
+                            return@setMethodCallHandler
+                        }
+                        val intent = Intent(Intent.ACTION_VIEW, parsed)
                         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         startActivity(intent)
                         result.success(true)
@@ -126,7 +132,12 @@ class MainActivity : FlutterActivity() {
                 "openFile" -> {
                     val path = call.argument<String>("path") ?: ""
                     try {
-                        val f = File(path)
+                        val attDir = File(filesDir, "attachments").canonicalPath + File.separator
+                        val f = File(path).canonicalFile
+                        if (!f.path.startsWith(attDir)) {
+                            result.success(false)
+                            return@setMethodCallHandler
+                        }
                         val uri = FileProvider.getUriForFile(
                             this,
                             "$packageName.fileprovider",
@@ -301,7 +312,9 @@ class MainActivity : FlutterActivity() {
         return try {
             contentResolver.query(uri, null, null, null, null)?.use { cursor ->
                 val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (idx >= 0 && cursor.moveToFirst()) cursor.getString(idx) else null
+                if (idx >= 0 && cursor.moveToFirst()) {
+                    cursor.getString(idx)?.substringAfterLast('/')?.substringAfterLast('\\')
+                } else null
             }
         } catch (_: Exception) {
             null

@@ -309,13 +309,16 @@ mod imp {
 
     /// Downloads a YouTube thumbnail quietly into cache dir using built-in `curl.exe`.
     pub fn download_file_quiet(url: &str, dest: &std::path::Path) -> bool {
+        if !url.starts_with("https://") {
+            return false;
+        }
         if let Some(parent) = dest.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
         let tmp = dest.with_extension("jpg.part");
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let ok = Command::new("curl.exe")
-            .args(["-fsSL", "--max-time", "8", "-o"])
+            .args(["-fsSL", "--proto", "=https", "--max-time", "8", "-o"])
             .arg(&tmp)
             .arg(url)
             .creation_flags(CREATE_NO_WINDOW)
